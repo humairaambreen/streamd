@@ -57,6 +57,7 @@ pub struct SessionMeta {
 pub struct SessionStatus {
     pub percent: f32,
     pub speed_bps: u64,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,7 +104,72 @@ struct Session {
     ready_notify: Notify,
     head: AtomicU64,
     dead: AtomicBool,
+    download_all: AtomicBool,
     thumb_cache: Mutex<HashMap<u64, Bytes>>,
+}
+
+struct YtdlPreview {
+    page_url: String,
+    stream_url: Option<String>,
+    resolved: bool,
+    thumb_cache: HashMap<u64, Bytes>,
+}
+
+type YtdlMap = Arc<Mutex<HashMap<String, Arc<Mutex<YtdlPreview>>>>>;
+
+pub fn extract_youtube_id(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let cand = if host == "youtu.be" || host.ends_with(".youtu.be") {
+        parsed.path_segments()?.next()?.to_string()
+    } else if host.contains("youtube.com") || host.contains("youtube-nocookie.com") {
+        if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "v") {
+            v.into_owned()
+        } else {
+            let segs: Vec<&str> = parsed.path_segments()?.collect();
+            if segs.len() >= 2 && matches!(segs[0], "shorts" | "embed" | "live" | "v") {
+                segs[1].to_string()
+            } else {
+                return None;
+            }
+        }
+    } else {
+        return None;
+    };
+    let clean: String = cand
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.len() >= 8 {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+async fn resolve_ytdl_preview_url(page_url: &str) -> Option<String> {
+    let out = Command::new("yt-dlp")
+        .args([
+            "-g",
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            "worstvideo[height>=144][protocol^=http]/bestvideo[height<=360][protocol^=http]/worst[protocol^=http]/best",
+            page_url,
+        ])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .map(str::to_string)
 }
 
 pub struct Engine {
@@ -112,6 +178,7 @@ pub struct Engine {
     http: reqwest::Client,
     dir: PathBuf,
     sess: SrvState,
+    ytdl: YtdlMap,
     thumb_sem: Semaphore,
 }
 
@@ -337,6 +404,7 @@ async fn probe_url(
         .get(url)
         .headers(active_headers.clone())
         .header(H::RANGE, "bytes=0-1023")
+        .timeout(Duration::from_secs(12))
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("Could not connect: {e}"))?;
@@ -349,6 +417,7 @@ async fn probe_url(
                 .get(url)
                 .headers(retry_headers.clone())
                 .header(H::RANGE, "bytes=0-1023")
+                .timeout(Duration::from_secs(12))
                 .send()
                 .await
             {
@@ -375,6 +444,7 @@ async fn probe_url(
                 .get(url)
                 .headers(retry_headers.clone())
                 .header(H::RANGE, "bytes=0-1023")
+                .timeout(Duration::from_secs(12))
                 .send()
                 .await
             {
@@ -391,7 +461,13 @@ async fn probe_url(
         resp.status(),
         StatusCode::FORBIDDEN | StatusCode::RANGE_NOT_SATISFIABLE | StatusCode::BAD_REQUEST
     ) {
-        if let Ok(r2) = http.get(url).headers(active_headers.clone()).send().await {
+        if let Ok(r2) = http
+            .get(url)
+            .headers(active_headers.clone())
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        {
             if r2.status().is_success() || resp.status() != StatusCode::FORBIDDEN {
                 resp = r2;
             }
@@ -413,6 +489,7 @@ async fn fetch_chunk(
         .get(&url)
         .headers(s.headers.clone())
         .header(H::RANGE, format!("bytes={lo}-{hi}"))
+        .timeout(Duration::from_secs(20))
         .send()
         .await?;
 
@@ -422,6 +499,7 @@ async fn fetch_chunk(
                 .get(&s.orig_url)
                 .headers(s.headers.clone())
                 .header(H::RANGE, format!("bytes={lo}-{hi}"))
+                .timeout(Duration::from_secs(20))
                 .send()
                 .await?;
             if r2.status() == StatusCode::PARTIAL_CONTENT {
@@ -461,6 +539,11 @@ async fn worker(http: reqwest::Client, s: Arc<Session>) {
                 if let Some(i) = (h..end).find(|&i| st.chunks[i] == 0) {
                     st.chunks[i] = 1;
                     chosen = Some(i);
+                } else if s.download_all.load(Relaxed) {
+                    if let Some(i) = (0..st.chunks.len()).find(|&i| st.chunks[i] == 0) {
+                        st.chunks[i] = 1;
+                        chosen = Some(i);
+                    }
                 }
             }
             chosen
@@ -786,6 +869,7 @@ impl Engine {
             http,
             dir,
             sess: sess_map,
+            ytdl: Arc::new(Mutex::new(HashMap::new())),
             thumb_sem: Semaphore::new(3),
         }))
     }
@@ -795,6 +879,7 @@ impl Engine {
         let dir = self.dir.clone();
         let port = self.port;
         let sess_map = self.sess.clone();
+        let ytdl_map = self.ytdl.clone();
 
         self.rt.block_on(async move {
             let url = req.url.trim().to_string();
@@ -817,6 +902,11 @@ impl Engine {
                 }
                 anyhow::bail!("{detail}");
             }
+            if status == StatusCode::BAD_REQUEST {
+                anyhow::bail!(
+                    "Link rejected or expired (HTTP 400). Grab a fresh link or add Cookie in More options."
+                );
+            }
             if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
                 anyhow::bail!("Video not found or link expired (HTTP {status}).");
             }
@@ -825,6 +915,43 @@ impl Engine {
                 "Server returned HTTP {status}"
             );
             if is_html_response(resp.headers()) {
+                // Pass web video pages (YouTube, Vimeo, Twitch, etc.) directly to libmpv's built-in yt-dlp!
+                let lower = url.to_ascii_lowercase();
+                if lower.contains("youtube.com/")
+                    || lower.contains("youtu.be/")
+                    || lower.contains("vimeo.com/")
+                    || lower.contains("twitch.tv/")
+                    || lower.contains("dailymotion.com/")
+                {
+                    let id = format!(
+                        "ytdl_{:x}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_nanos()
+                    );
+                    let entry = Arc::new(Mutex::new(YtdlPreview {
+                        page_url: url.clone(),
+                        stream_url: None,
+                        resolved: false,
+                        thumb_cache: HashMap::new(),
+                    }));
+                    ytdl_map.lock().await.insert(id.clone(), entry.clone());
+                    // Pre-resolve a lightweight direct HTTP preview stream in the background
+                    // so seekbar thumbnail previews work immediately on hover!
+                    let bg_url = url.clone();
+                    tokio::spawn(async move {
+                        let resolved = resolve_ytdl_preview_url(&bg_url).await;
+                        let mut st = entry.lock().await;
+                        st.stream_url = resolved;
+                        st.resolved = true;
+                    });
+                    return Ok(SessionMeta {
+                        id,
+                        name: url.clone(),
+                        media_url: url,
+                        is_local: false,
+                    });
+                }
                 anyhow::bail!("URL returned an HTML webpage instead of a direct video file.");
             }
 
@@ -948,6 +1075,7 @@ impl Engine {
                 ready_notify: Notify::new(),
                 head: AtomicU64::new(0),
                 dead: AtomicBool::new(false),
+                download_all: AtomicBool::new(false),
                 thumb_cache: Mutex::new(HashMap::new()),
             });
 
@@ -1183,7 +1311,33 @@ impl Engine {
             } else {
                 0.0
             };
-            Some(SessionStatus { percent, speed_bps })
+            let error = s.state.lock().await.error.clone();
+            Some(SessionStatus {
+                percent,
+                speed_bps,
+                error,
+            })
+        })
+    }
+
+    /// Fetches the official HD cover thumbnail for any YouTube link (100% cross-platform HTTP).
+    pub fn fetch_youtube_poster(&self, url: &str) -> Option<Bytes> {
+        let vid = extract_youtube_id(url)?;
+        let http = self.http.clone();
+        self.rt.block_on(async move {
+            for variant in ["maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg"] {
+                let u = format!("https://i.ytimg.com/vi/{vid}/{variant}");
+                if let Ok(resp) = http.get(&u).timeout(Duration::from_secs(10)).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if bytes.len() > 2048 {
+                                return Some(bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            None
         })
     }
 
@@ -1198,6 +1352,7 @@ impl Engine {
         expected_gen: u64,
     ) -> Option<Bytes> {
         let sess_map = self.sess.clone();
+        let ytdl_map = self.ytdl.clone();
         let id = id.to_string();
         let local_owned = local_path.map(str::to_string);
         let gen_check = gen_arc.clone();
@@ -1207,8 +1362,36 @@ impl Engine {
                 return None;
             }
             let cache_key = (bucket_sec << 16) | (scale_w as u64);
+            let mut ytdl_entry_opt: Option<Arc<Mutex<YtdlPreview>>> = None;
             let (input_src, sess_opt) = if let Some(lp) = local_owned {
                 (lp, None)
+            } else if id.starts_with("ytdl_") {
+                let entry = ytdl_map.lock().await.get(&id)?.clone();
+                let (hit, already_resolved, stream_url, page_url) = {
+                    let st = entry.lock().await;
+                    (
+                        st.thumb_cache.get(&cache_key).cloned(),
+                        st.resolved,
+                        st.stream_url.clone(),
+                        st.page_url.clone(),
+                    )
+                };
+                if let Some(h) = hit {
+                    return Some(h);
+                }
+                let src = if let Some(u) = stream_url {
+                    u
+                } else if !already_resolved {
+                    let u = resolve_ytdl_preview_url(&page_url).await?;
+                    let mut st = entry.lock().await;
+                    st.stream_url = Some(u.clone());
+                    st.resolved = true;
+                    u
+                } else {
+                    return None;
+                };
+                ytdl_entry_opt = Some(entry);
+                (src, None)
             } else {
                 let s = sess_map.lock().await.get(&id)?.clone();
                 if let Some(hit) = s.thumb_cache.lock().await.get(&cache_key).cloned() {
@@ -1233,15 +1416,20 @@ impl Engine {
                 return None;
             }
             let qv = if scale_w >= 640 { "3" } else { "9" };
+            let (analyze, probe) = if ytdl_entry_opt.is_some() {
+                ("500000", "500000")
+            } else {
+                ("150000", "250000")
+            };
             let mut cmd = Command::new("ffmpeg");
             cmd.args([
                 "-v",
                 "error",
                 "-noaccurate_seek",
                 "-analyzeduration",
-                "150000",
+                analyze,
                 "-probesize",
-                "250000",
+                probe,
                 "-ss",
                 &bucket_sec.to_string(),
                 "-i",
@@ -1280,6 +1468,8 @@ impl Engine {
                 let b = Bytes::from(out.stdout);
                 if let Some(s) = sess_opt {
                     s.thumb_cache.lock().await.insert(cache_key, b.clone());
+                } else if let Some(y) = ytdl_entry_opt {
+                    y.lock().await.thumb_cache.insert(cache_key, b.clone());
                 }
                 Some(b)
             } else {
@@ -1288,10 +1478,161 @@ impl Engine {
         })
     }
 
+    /// Saves any active stream (32-connection parallel HTTP or YouTube/yt-dlp) or standalone URL
+    /// directly to `dest` on disk while streaming progress `0.0..=1.0` over `progress_tx`.
+    pub fn save_offline(
+        self: &Arc<Self>,
+        sess_id: Option<String>,
+        req: OpenReq,
+        dest: PathBuf,
+        progress_tx: std::sync::mpsc::Sender<Result<f32, String>>,
+    ) {
+        let eng = self.clone();
+        std::thread::spawn(move || {
+            let lower = req.url.trim().to_ascii_lowercase();
+            let is_ytdl = sess_id
+                .as_deref()
+                .map_or(false, |id| id.starts_with("ytdl_"))
+                || lower.contains("youtube.com/")
+                || lower.contains("youtu.be/")
+                || lower.contains("vimeo.com/")
+                || lower.contains("twitch.tv/")
+                || lower.contains("dailymotion.com/");
+
+            if is_ytdl {
+                let _ = progress_tx.send(Ok(0.01));
+                let dest_s = dest.to_string_lossy().into_owned();
+                let mut child = match std::process::Command::new("yt-dlp")
+                    .args([
+                        "-f",
+                        "bestvideo[height<=2160]+bestaudio/best",
+                        "--merge-output-format",
+                        "mp4",
+                        "--no-playlist",
+                        "--newline",
+                        "-o",
+                        &dest_s,
+                        req.url.trim(),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = progress_tx.send(Err(format!("yt-dlp not found: {e}")));
+                        return;
+                    }
+                };
+                if let Some(stdout) = child.stdout.take() {
+                    use std::io::{BufRead, BufReader};
+                    for line in BufReader::new(stdout).lines().flatten() {
+                        if let Some(rest) = line.strip_prefix("[download]") {
+                            if let Some(pct_tok) =
+                                rest.split_whitespace().find(|t| t.ends_with('%'))
+                            {
+                                if let Ok(p) = pct_tok.trim_end_matches('%').parse::<f32>() {
+                                    let _ = progress_tx.send(Ok((p / 100.0).clamp(0.01, 0.99)));
+                                }
+                            }
+                        }
+                    }
+                }
+                match child.wait() {
+                    Ok(st) if st.success() => {
+                        let _ = progress_tx.send(Ok(1.0));
+                    }
+                    _ => {
+                        let _ = progress_tx.send(Err("Offline save failed.".into()));
+                    }
+                }
+                return;
+            }
+
+            // Direct HTTP link: reuse active 32-connection session if open, or spin up a temp one!
+            let (target_id, owns_session) = if let Some(id) = sess_id {
+                (id, false)
+            } else {
+                let _ = progress_tx.send(Ok(0.01));
+                match eng.open(req) {
+                    Ok(meta) => (meta.id, true),
+                    Err(e) => {
+                        let _ = progress_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                }
+            };
+
+            let res: Result<(), String> = eng.rt.block_on(async {
+                let s = eng
+                    .sess
+                    .lock()
+                    .await
+                    .get(&target_id)
+                    .cloned()
+                    .ok_or_else(|| "Stream session closed.".to_string())?;
+                s.download_all.store(true, Relaxed);
+                s.work_notify.notify_waiters();
+
+                loop {
+                    if s.dead.load(Relaxed) {
+                        return Err("Stream closed before save finished.".into());
+                    }
+                    let (done, err) = if s.range_ok {
+                        let st = s.state.lock().await;
+                        let total = st.chunks.len().max(1);
+                        let pct = (st.done_chunks as f32 / total as f32).clamp(0.01, 0.99);
+                        let _ = progress_tx.send(Ok(pct));
+                        (
+                            !st.chunks.is_empty() && st.done_chunks == st.chunks.len(),
+                            st.error.clone(),
+                        )
+                    } else {
+                        let dl = s.downloaded_bytes.load(Relaxed);
+                        let tot = s.len.load(Relaxed);
+                        let pct = if tot > 0 {
+                            (dl as f32 / tot as f32).clamp(0.01, 0.99)
+                        } else {
+                            0.5
+                        };
+                        let _ = progress_tx.send(Ok(pct));
+                        (s.seq_eof.load(Relaxed), s.state.lock().await.error.clone())
+                    };
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    if done {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(140)).await;
+                }
+                tokio::fs::copy(&s.path, &dest)
+                    .await
+                    .map_err(|e| format!("Could not write file: {e}"))?;
+                Ok(())
+            });
+
+            if owns_session {
+                eng.close(&target_id);
+            }
+            match res {
+                Ok(()) => {
+                    let _ = progress_tx.send(Ok(1.0));
+                }
+                Err(e) => {
+                    let _ = progress_tx.send(Err(e));
+                }
+            }
+        });
+    }
+
     pub fn close(&self, id: &str) {
         let sess_map = self.sess.clone();
+        let ytdl_map = self.ytdl.clone();
         let id = id.to_string();
         self.rt.block_on(async move {
+            ytdl_map.lock().await.remove(&id);
             if let Some(s) = sess_map.lock().await.remove(&id) {
                 s.dead.store(true, Relaxed);
                 s.work_notify.notify_waiters();
@@ -1303,8 +1644,10 @@ impl Engine {
 
     pub fn close_all(&self) {
         let sess_map = self.sess.clone();
+        let ytdl_map = self.ytdl.clone();
         let dir = self.dir.clone();
         self.rt.block_on(async move {
+            ytdl_map.lock().await.clear();
             let items: Vec<Arc<Session>> = sess_map.lock().await.drain().map(|(_, v)| v).collect();
             for s in items {
                 s.dead.store(true, Relaxed);
@@ -1340,5 +1683,37 @@ mod tests {
             percent_decode("Sample%20Video%201080p.mkv"),
             "Sample Video 1080p.mkv"
         );
+    }
+
+    #[test]
+    fn test_extract_youtube_id() {
+        assert_eq!(
+            extract_youtube_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s"),
+            Some("dQw4w9WgXcQ".into())
+        );
+        assert_eq!(
+            extract_youtube_id("https://youtu.be/dQw4w9WgXcQ?si=abc"),
+            Some("dQw4w9WgXcQ".into())
+        );
+        assert_eq!(
+            extract_youtube_id("https://www.youtube.com/shorts/abcdefghijk"),
+            Some("abcdefghijk".into())
+        );
+        assert_eq!(extract_youtube_id("https://example.com/video.mp4"), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_youtube_poster_fetch() {
+        let eng = Engine::start().expect("engine start");
+        let bytes = eng
+            .fetch_youtube_poster("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .expect("should fetch live YouTube poster JPEG");
+        assert!(
+            bytes.len() > 5_000,
+            "expected real JPEG, got {} bytes",
+            bytes.len()
+        );
+        assert_eq!(&bytes[0..2], &[0xFF, 0xD8], "expected JPEG SOI header");
     }
 }

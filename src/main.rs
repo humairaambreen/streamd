@@ -1,6 +1,8 @@
+mod ai;
 mod blur;
 mod engine;
 mod mpv;
+mod onnx_ai;
 
 use blur::GpuBlur;
 
@@ -14,8 +16,9 @@ use eframe::{
 };
 use engine::{Engine, OnlineLyrics, OnlineSub, OpenReq, SessionMeta, SessionStatus};
 use mpv::{MpvPlayer, PlayerSnapshot};
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -25,6 +28,8 @@ use std::{
 };
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
+const FONT_INTER_THIN: &[u8] = include_bytes!("../assets/Inter-Thin.ttf");
 
 fn ease_in_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -55,41 +60,33 @@ fn load_app_icon() -> Option<IconData> {
     })
 }
 
-/// Loads a single clean modern geometric sans-serif font (SF Pro on macOS, Segoe UI on Windows).
+/// Loads bundled Inter v4.1 (Regular + Display Thin) identically across macOS, Windows, and Linux.
 fn setup_fonts(ctx: &egui::Context) {
-    let candidates: &[&str] = &[
-        #[cfg(target_os = "macos")]
-        "/System/Library/Fonts/SFNS.ttf",
-        #[cfg(target_os = "macos")]
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        #[cfg(target_os = "windows")]
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        #[cfg(all(unix, not(target_os = "macos")))]
-        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-        #[cfg(all(unix, not(target_os = "macos")))]
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ];
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "clean_sans".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "clean_sans".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .insert(0, "clean_sans".to_owned());
-            ctx.set_fonts(fonts);
-            break;
-        }
-    }
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "inter_regular".to_owned(),
+        Arc::new(egui::FontData::from_static(FONT_INTER_REGULAR)),
+    );
+    fonts.font_data.insert(
+        "inter_thin".to_owned(),
+        Arc::new(egui::FontData::from_static(FONT_INTER_THIN)),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "inter_regular".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .insert(0, "inter_regular".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Name("thin".into()))
+        .or_default()
+        .extend(["inter_thin".to_owned(), "inter_regular".to_owned()]);
+    ctx.set_fonts(fonts);
 }
 
 fn fmt_time(sec: f64) -> String {
@@ -300,13 +297,48 @@ fn is_photo_ext(path: &Path) -> bool {
                 | "avif"
                 | "jxl"
                 | "dng"
+                | "svg"
         )
     )
 }
 
-/// Decodes any photo format safely (with content-sniffed format so misnamed PNG/JPEG never crashes,
-/// plus macOS Apple ImageIO `sips` and cross-platform `ffmpeg` fallback for HEIC/HEIF/AVIF/DNG).
+/// Decodes any photo/SVG safely: pure-Rust `resvg` for SVGs (zero Dock bounce, cross-platform),
+/// content-sniffed `image` for JPG/PNG/WebP/GIF/BMP/TIFF, and `sips`/`ffmpeg` for HEIC/AVIF/DNG.
 fn decode_any_photo(path: &Path, max_dim: u32) -> Option<ColorImage> {
+    let is_svg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or(false, |e| e.eq_ignore_ascii_case("svg"));
+
+    if is_svg {
+        let data = std::fs::read(path).ok()?;
+        let opt = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_data(&data, &opt).ok()?;
+        let sz = tree.size();
+        let sw = sz.width().max(1.0);
+        let sh = sz.height().max(1.0);
+        let scale = (max_dim as f32 / sw.max(sh)).min(8.0);
+        let pw = (sw * scale).round().max(1.0) as u32;
+        let ph = (sh * scale).round().max(1.0) as u32;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
+        let tf = resvg::tiny_skia::Transform::from_scale(pw as f32 / sw, ph as f32 / sh);
+        resvg::render(&tree, tf, &mut pixmap.as_mut());
+        // Convert premultiplied RGBA from tiny-skia to straight RGBA for egui
+        let mut straight = vec![0u8; (pw * ph * 4) as usize];
+        for (i, px) in pixmap.pixels().iter().enumerate() {
+            let d = px.demultiply();
+            let o = i * 4;
+            straight[o] = d.red();
+            straight[o + 1] = d.green();
+            straight[o + 2] = d.blue();
+            straight[o + 3] = d.alpha();
+        }
+        return Some(ColorImage::from_rgba_unmultiplied(
+            [pw as usize, ph as usize],
+            &straight,
+        ));
+    }
+
     let native = std::panic::catch_unwind(|| {
         image::ImageReader::open(path)
             .ok()?
@@ -415,6 +447,85 @@ fn is_video_ext(path: &Path) -> bool {
                 | "crdownload"
         )
     )
+}
+
+/// Opens ONE native dialog that lets the user select ANY file OR ANY folder on macOS!
+#[cfg(target_os = "macos")]
+fn set_macos_mini_over_fullscreen(enable: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindowCollectionBehavior,
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let win = app
+        .keyWindow()
+        .or_else(|| app.mainWindow())
+        .or_else(|| app.windows().firstObject());
+    if let Some(w) = win {
+        if enable {
+            // Float across all macOS Spaces AND over native fullscreen apps!
+            w.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+            w.setLevel(NSFloatingWindowLevel);
+            w.setHidesOnDeactivate(false);
+        } else {
+            w.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
+            w.setLevel(NSNormalWindowLevel);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_macos_mini_over_fullscreen(_enable: bool) {}
+
+#[cfg(target_os = "macos")]
+fn pick_file_or_folder() -> Option<PathBuf> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    let mtm = MainThreadMarker::new()?;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    if panel.runModal() == NSModalResponseOK {
+        if let Some(url) = panel.URL() {
+            if let Some(p) = url.path() {
+                return Some(PathBuf::from(p.to_string()));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pick_file_or_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().pick_file()
+}
+
+fn reveal_in_os(path: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .args(["-R", path])
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{path}"))
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = Path::new(path).parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
 }
 
 fn scan_folder_media(dir: &Path) -> Vec<PathBuf> {
@@ -590,6 +701,190 @@ fn paint_rotated_image(
     p.add(Shape::mesh(mesh));
 }
 
+/// Exact 1:1 GPU port of the `Area` panel from `Copy Graph.html` (4x8 subtle grid, `#0F0F10 -> #0B0B0C`
+/// canvas, smooth quadratic-midpoint Bezier speed curve, 20% -> 0% vertical white area fill, 1.5px stroke).
+fn paint_copy_area_graph(p: &egui::Painter, rect: Rect, hist: &[(f32, f32)], ym: f32, alpha: f32) {
+    if alpha <= 0.01 || rect.width() < 16.0 || rect.height() < 16.0 {
+        return;
+    }
+    let a_u8 = |v: f32| (v.clamp(0.0, 1.0) * alpha * 255.0) as u8;
+    // Subtle dark gradient backdrop (`rgba(15,15,16,0.45)` -> `rgba(11,11,12,0.55)`) — zero border!
+    paint_fade_v(
+        p,
+        rect,
+        Color32::from_rgba_unmultiplied(15, 15, 16, a_u8(0.45)),
+        Color32::from_rgba_unmultiplied(11, 11, 12, a_u8(0.55)),
+    );
+    // Subtle 4x8 background grid (`rgba(255,255,255,0.05)`)
+    let grid_st = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(255, 255, 255, a_u8(0.05)),
+    );
+    for i in 1..4 {
+        let y = rect.top() + (rect.height() * i as f32 / 4.0).round() + 0.5;
+        p.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            grid_st,
+        );
+    }
+    for i in 1..8 {
+        let x = rect.left() + (rect.width() * i as f32 / 8.0).round() + 0.5;
+        p.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            grid_st,
+        );
+    }
+
+    if !hist.is_empty() {
+        let top = rect.top() + 8.0;
+        let base = rect.bottom() - 1.5;
+        let span = (base - top).max(1.0);
+        let y_max = ym.max(1.0);
+
+        // Always anchor cleanly at the bottom-left corner `(0.0, 0.0)` and keep strictly monotonic X
+        // so the curve rises smoothly from the bottom-left with ZERO center glitches or hidden ends!
+        let mut raw_pts: Vec<Pos2> = Vec::with_capacity(hist.len() + 2);
+        let origin = Pos2::new(rect.left(), base);
+        raw_pts.push(origin);
+        let mut last_x = rect.left();
+        for &(prog, spd) in hist {
+            let x = (rect.left() + prog.clamp(0.0, 1.0) * rect.width()).max(last_x);
+            let y = (base - (spd / y_max).clamp(0.0, 1.0) * span).clamp(top, base);
+            if x - last_x < 0.75 && raw_pts.len() > 1 {
+                // Update tip in-place instead of stacking glitchy vertical ticks on the same X pixel
+                if let Some(last) = raw_pts.last_mut() {
+                    last.x = x;
+                    last.y = y;
+                }
+            } else {
+                raw_pts.push(Pos2::new(x, y));
+                last_x = x;
+            }
+        }
+
+        if raw_pts.len() >= 2 {
+            // Quadratic-midpoint Bezier smoothing
+            let mut curve: Vec<Pos2> = Vec::with_capacity(raw_pts.len() * 4);
+            curve.push(raw_pts[0]);
+            for i in 1..raw_pts.len() - 1 {
+                let p_prev = if i == 1 {
+                    raw_pts[0]
+                } else {
+                    Pos2::new(
+                        (raw_pts[i - 1].x + raw_pts[i].x) * 0.5,
+                        (raw_pts[i - 1].y + raw_pts[i].y) * 0.5,
+                    )
+                };
+                let ctrl = raw_pts[i];
+                let p_next = Pos2::new(
+                    (raw_pts[i].x + raw_pts[i + 1].x) * 0.5,
+                    (raw_pts[i].y + raw_pts[i + 1].y) * 0.5,
+                );
+                for step in 1..=4 {
+                    let t = step as f32 / 4.0;
+                    let omt = 1.0 - t;
+                    let x = omt * omt * p_prev.x + 2.0 * omt * t * ctrl.x + t * t * p_next.x;
+                    let y = (omt * omt * p_prev.y + 2.0 * omt * t * ctrl.y + t * t * p_next.y)
+                        .clamp(top, base);
+                    curve.push(Pos2::new(x, y));
+                }
+            }
+            curve.push(*raw_pts.last().unwrap());
+
+            // Vertical gradient fill underneath curve (`rgba(242,241,234,0.22)` at top -> `0.0` at bottom)
+            let mut mesh = Mesh::default();
+            let h_tot = (rect.bottom() - top).max(1.0);
+            for pt in &curve {
+                let t_top = ((pt.y - top) / h_tot).clamp(0.0, 1.0);
+                let fill_a = 0.22 * (1.0 - t_top);
+                mesh.colored_vertex(
+                    *pt,
+                    Color32::from_rgba_unmultiplied(242, 241, 234, a_u8(fill_a)),
+                );
+                mesh.colored_vertex(
+                    Pos2::new(pt.x, rect.bottom()),
+                    Color32::from_rgba_unmultiplied(242, 241, 234, 0),
+                );
+            }
+            for i in 0..curve.len().saturating_sub(1) {
+                let v = (i * 2) as u32;
+                mesh.add_triangle(v, v + 1, v + 2);
+                mesh.add_triangle(v + 1, v + 3, v + 2);
+            }
+            p.add(Shape::mesh(mesh));
+
+            // Crisp 1.5px `#F2F1EA` top stroke + clean leading tip dot
+            let line_st = Stroke::new(
+                1.5_f32,
+                Color32::from_rgba_unmultiplied(242, 241, 234, a_u8(1.0)),
+            );
+            for w in curve.windows(2) {
+                p.line_segment([w[0], w[1]], line_st);
+            }
+            if let Some(&tip) = curve.last() {
+                p.circle_filled(
+                    tip,
+                    2.4,
+                    Color32::from_rgba_unmultiplied(242, 241, 234, a_u8(1.0)),
+                );
+            }
+        }
+    }
+}
+
+/// Paints NumberFlow-style rolling digits left-aligned at `pos`, returning total width consumed.
+fn paint_inline_rolling_pct(
+    p: &egui::Painter,
+    counter: &TwinTraceCounter,
+    origin: Pos2,
+    fs: f32,
+    alpha: f32,
+) -> f32 {
+    let thin_font = FontId::new(fs, egui::FontFamily::Name("thin".into()));
+    let col = Color32::from_rgb(242, 241, 234);
+    let slot_base_w = fs * 0.56;
+    let slot_h = fs * 1.12;
+    let cy = origin.y + slot_h * 0.5;
+    let mut cur_x = origin.x;
+    for &slot_idx in &[2usize, 1, 0] {
+        let vis = smoothstep(counter.slot_vis[slot_idx]);
+        let w = slot_base_w * vis;
+        if w > 0.5 && vis > 0.02 {
+            let slot_r = Rect::from_min_size(Pos2::new(cur_x, origin.y), Vec2::new(w, slot_h));
+            let clipped = p.with_clip_rect(slot_r);
+            let dpos = counter.digit_pos[slot_idx];
+            let d_lo = (dpos.floor() as i32 - 1).max(0);
+            let d_hi = (dpos.ceil() as i32 + 1).min(9);
+            for d in d_lo..=d_hi {
+                let dy = (d as f32 - dpos) * fs;
+                let norm_dist = (dy.abs() / (slot_h * 0.5)).clamp(0.0, 1.0);
+                let edge_mask = if norm_dist > 0.56 {
+                    1.0 - ((norm_dist - 0.56) / 0.44).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let da = alpha * vis * edge_mask;
+                if da > 0.02 {
+                    clipped.text(
+                        Pos2::new(slot_r.center().x, cy + dy),
+                        Align2::CENTER_CENTER,
+                        format!("{d}"),
+                        thin_font.clone(),
+                        Color32::from_rgba_unmultiplied(
+                            col.r(),
+                            col.g(),
+                            col.b(),
+                            (da * 255.0) as u8,
+                        ),
+                    );
+                }
+            }
+        }
+        cur_x += w;
+    }
+    cur_x - origin.x
+}
+
 // ---------- Smooth GPU vertex-interpolated fade gradients ----------
 fn paint_fade_v(p: &egui::Painter, rect: Rect, top_col: Color32, bot_col: Color32) {
     let mut mesh = Mesh::default();
@@ -738,6 +1033,28 @@ fn draw_speaker(p: &egui::Painter, r: Rect, col: Color32, muted: bool) {
     }
 }
 
+fn draw_pip(p: &egui::Painter, r: Rect, col: Color32, active: bool) {
+    let c = r.center();
+    let st = Stroke::new(1.5_f32, col);
+    let outer = Rect::from_center_size(c, Vec2::new(14.0, 10.0));
+    p.rect_stroke(outer, CornerRadius::ZERO, st, egui::StrokeKind::Middle);
+    if active {
+        // Expand-out inner square (top-left)
+        let inner = Rect::from_min_size(
+            Pos2::new(outer.left() + 2.0, outer.top() + 2.0),
+            Vec2::new(5.5, 4.0),
+        );
+        p.rect_filled(inner, CornerRadius::ZERO, col);
+    } else {
+        // Mini-player corner inset (bottom-right)
+        let inner = Rect::from_min_size(
+            Pos2::new(outer.right() - 7.5, outer.bottom() - 6.0),
+            Vec2::new(5.5, 4.0),
+        );
+        p.rect_filled(inner, CornerRadius::ZERO, col);
+    }
+}
+
 fn draw_fullscreen(p: &egui::Painter, r: Rect, col: Color32, exit: bool) {
     let c = r.center();
     let s = 5.5;
@@ -860,6 +1177,840 @@ fn draw_chevron_right(p: &egui::Painter, r: Rect, col: Color32) {
         [Pos2::new(c.x + 2.5, c.y), Pos2::new(c.x - 2.5, c.y + 4.5)],
         st,
     );
+}
+
+fn draw_search(p: &egui::Painter, r: Rect, col: Color32) {
+    let c = r.center() - Vec2::new(1.5, 1.5);
+    let st = Stroke::new(1.5_f32, col);
+    p.circle_stroke(c, 5.2, st);
+    p.line_segment(
+        [
+            Pos2::new(c.x + 3.8, c.y + 3.8),
+            Pos2::new(c.x + 7.5, c.y + 7.5),
+        ],
+        st,
+    );
+}
+
+fn draw_home_icon(p: &egui::Painter, r: Rect, col: Color32) {
+    let c = r.center();
+    let st = Stroke::new(1.5_f32, col);
+    p.line_segment(
+        [Pos2::new(c.x - 6.5, c.y - 0.5), Pos2::new(c.x, c.y - 6.5)],
+        st,
+    );
+    p.line_segment(
+        [Pos2::new(c.x, c.y - 6.5), Pos2::new(c.x + 6.5, c.y - 0.5)],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 4.8, c.y - 1.5),
+            Pos2::new(c.x - 4.8, c.y + 6.0),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x + 4.8, c.y - 1.5),
+            Pos2::new(c.x + 4.8, c.y + 6.0),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 4.8, c.y + 6.0),
+            Pos2::new(c.x + 4.8, c.y + 6.0),
+        ],
+        st,
+    );
+}
+
+fn draw_folder_small(p: &egui::Painter, r: Rect, col: Color32) {
+    let c = r.center();
+    let st = Stroke::new(1.4_f32, col);
+    let pts = vec![
+        Pos2::new(c.x - 6.5, c.y - 4.5),
+        Pos2::new(c.x - 1.5, c.y - 4.5),
+        Pos2::new(c.x, c.y - 2.8),
+        Pos2::new(c.x + 6.5, c.y - 2.8),
+        Pos2::new(c.x + 6.5, c.y + 5.0),
+        Pos2::new(c.x - 6.5, c.y + 5.0),
+    ];
+    p.add(Shape::closed_line(pts, st));
+}
+
+fn draw_palette_small(p: &egui::Painter, r: Rect, col: Color32) {
+    // Sleek diagonal eyedropper / color-picker pipette icon
+    let c = r.center();
+    let st = Stroke::new(1.45_f32, col);
+    // Pipette tip (bottom-left) to barrel
+    p.line_segment(
+        [
+            Pos2::new(c.x - 6.0, c.y + 6.0),
+            Pos2::new(c.x - 3.6, c.y + 5.2),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 6.0, c.y + 6.0),
+            Pos2::new(c.x - 5.2, c.y + 3.6),
+        ],
+        st,
+    );
+    // Glass barrel walls
+    p.line_segment(
+        [
+            Pos2::new(c.x - 5.2, c.y + 3.6),
+            Pos2::new(c.x + 1.0, c.y - 2.6),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x - 3.6, c.y + 5.2),
+            Pos2::new(c.x + 2.6, c.y - 1.0),
+        ],
+        st,
+    );
+    // Collar crossbar
+    p.line_segment(
+        [
+            Pos2::new(c.x - 0.3, c.y - 3.9),
+            Pos2::new(c.x + 3.9, c.y + 0.3),
+        ],
+        Stroke::new(1.6_f32, col),
+    );
+    // Top-right rubber bulb
+    p.circle_filled(Pos2::new(c.x + 4.0, c.y - 4.0), 2.5, col);
+}
+
+fn draw_close_x_small(p: &egui::Painter, r: Rect, col: Color32) {
+    let c = r.center();
+    let d = 3.8_f32;
+    let st = Stroke::new(1.45_f32, col);
+    p.line_segment(
+        [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+        st,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+        st,
+    );
+}
+
+/// Exact 1:1 GPU vector port of the "Twin trace" sharp-cornered loader from `twin_trace_counter(1).html`.
+/// Keeps the spinning comet length strictly `< 0.38` of perimeter so the two opposite traces NEVER
+/// touch or look "already complete" until the `100%` cubic Hermite finish seals the sharp square!
+fn twin_trace_arc_norm(t: f64, off_norm: f32) -> (f32, f32) {
+    let ease = |u: f32| -> f32 {
+        if u < 0.5 {
+            4.0 * u * u * u
+        } else {
+            1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+        }
+    };
+    let seg = |u: f32, a: f32, b: f32| -> f32 { ((u - a) / (b - a)).clamp(0.0, 1.0) };
+    let t_period = 1.9_f64;
+    let n = (t / t_period).floor();
+    let f = (t / t_period - n) as f32;
+    let nf = n as f32;
+    let head = nf * 0.5 + 0.5 * (1.0 - (1.0 - seg(f, 0.0, 0.6)).powi(3));
+    let raw_tail = nf * 0.5 - 0.18 + 0.5 * ease(seg(f, 0.32, 1.0));
+    let tail = raw_tail.max(head - 0.36);
+    (tail + off_norm, head + off_norm)
+}
+
+/// Renders one trace arc along the sharp square perimeter as a single smooth GPU vertex-colored
+/// quad ribbon (zero banding, zero overlapping segment caps, razor-sharp 90° miter corners!).
+fn draw_twin_trace_arc_range(
+    p: &egui::Painter,
+    center: Pos2,
+    half: f32,
+    a_norm: f32,
+    b_norm: f32,
+    alpha: f32,
+    fill: f32,
+    lw: f32,
+    color: Color32,
+) {
+    let side = 2.0 * half;
+    let perim = 8.0 * half;
+    let a = a_norm * perim;
+    let b = b_norm * perim;
+    let len = b - a;
+    if len <= 0.5 || alpha <= 0.01 {
+        return;
+    }
+    let hw = lw * 0.5;
+    let sq = [
+        Vec2::new(-1.0, -1.0),
+        Vec2::new(1.0, -1.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(-1.0, 1.0),
+    ];
+    let edge_normals = [
+        Vec2::new(0.0, -1.0), // top edge outward
+        Vec2::new(1.0, 0.0),  // right edge outward
+        Vec2::new(0.0, 1.0),  // bottom edge outward
+        Vec2::new(-1.0, 0.0), // left edge outward
+    ];
+    let soft = |u: f32| -> f32 {
+        let c = u.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+    let alpha_at = |s: f32| -> Color32 {
+        let g = soft((s - a) / len);
+        let a_val = alpha * (g + (1.0 - g) * fill);
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (a_val * 255.0) as u8)
+    };
+
+    // Split [a, b] strictly at square edge boundaries (k * side) and paint each straight edge
+    // span as a clean vertex-interpolated GPU quad ribbon (extended by hw at corners for sharp miters)!
+    let k_start = (a / side).floor() as i32;
+    let k_end = (b / side).ceil() as i32;
+    let mut mesh = Mesh::default();
+
+    for k in k_start..k_end {
+        let e0 = (k as f32) * side;
+        let e1 = e0 + side;
+        let seg_s = a.max(e0);
+        let seg_e = b.min(e1);
+        if seg_e - seg_s <= 0.25 {
+            continue;
+        }
+        let edge_idx = k.rem_euclid(4) as usize;
+        let p0_dir = sq[edge_idx];
+        let p1_dir = sq[(edge_idx + 1) % 4];
+        let tang = Vec2::new((p1_dir.x - p0_dir.x) * 0.5, (p1_dir.y - p0_dir.y) * 0.5);
+        let norm = edge_normals[edge_idx];
+
+        let pos_of = |s: f32| -> Pos2 {
+            let f = ((s - e0) / side).clamp(0.0, 1.0);
+            Pos2::new(
+                center.x + half * (p0_dir.x + (p1_dir.x - p0_dir.x) * f),
+                center.y + half * (p0_dir.y + (p1_dir.y - p0_dir.y) * f),
+            )
+        };
+
+        // Subdivide softly along the edge so `soft(u)` cubic S-curve is silky smooth with zero banding
+        let sub = ((seg_e - seg_s) / 8.0).ceil().clamp(2.0, 16.0) as usize;
+        let base_v = mesh.vertices.len() as u32;
+        for i in 0..=sub {
+            let s = seg_s + (seg_e - seg_s) * (i as f32 / sub as f32);
+            let mut pt = pos_of(s);
+            // Clean miter extension at exact corners so 90° turns are razor-sharp
+            if i == 0 && (seg_s - e0).abs() < 0.1 && a < e0 {
+                pt -= tang * hw;
+            }
+            if i == sub && (seg_e - e1).abs() < 0.1 && b > e1 {
+                pt += tang * hw;
+            }
+            let col = alpha_at(s);
+            mesh.colored_vertex(pt + norm * hw, col);
+            mesh.colored_vertex(pt - norm * hw, col);
+        }
+        for i in 0..sub {
+            let v = base_v + (i as u32) * 2;
+            mesh.add_triangle(v, v + 1, v + 2);
+            mesh.add_triangle(v + 1, v + 3, v + 2);
+        }
+    }
+    if !mesh.indices.is_empty() {
+        p.add(Shape::mesh(mesh));
+    }
+}
+
+fn draw_twin_trace(
+    p: &egui::Painter,
+    center: Pos2,
+    half: f32,
+    time_s: f64,
+    alpha: f32,
+    color: Color32,
+) {
+    if alpha <= 0.01 || half <= 1.0 {
+        return;
+    }
+    let scale = (half / 44.0).clamp(0.22, 1.5);
+    let side = 2.0 * half;
+    let rail_r = Rect::from_center_size(center, Vec2::splat(side));
+    p.rect_stroke(
+        rail_r,
+        CornerRadius::ZERO,
+        Stroke::new(
+            (1.3 * scale).max(1.0),
+            Color32::from_rgba_unmultiplied(
+                color.r(),
+                color.g(),
+                color.b(),
+                (0.12 * alpha * 255.0) as u8,
+            ),
+        ),
+        egui::StrokeKind::Middle,
+    );
+    let lw = (2.1 * scale).max(1.35);
+    for off in [0.0_f32, 0.5_f32] {
+        let (a, b) = twin_trace_arc_norm(time_s, off);
+        draw_twin_trace_arc_range(p, center, half, a, b, alpha, 0.0, lw, color);
+    }
+}
+
+fn ui_twin_trace(ui: &mut egui::Ui, _blur: &Option<Arc<GpuBlur>>, half: f32, color: Color32) {
+    let dim = half * 2.0 + 4.0;
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(dim), Sense::hover());
+    let t = ui.ctx().input(|i| i.time);
+    draw_twin_trace(ui.painter(), r.center(), half, t, 1.0, color);
+    ui.ctx().request_repaint();
+}
+
+/// Maps real AI Dubbing pipeline status strings to smooth `(floor%, ceiling%)` progress bounds
+/// so the rolling counter advances continuously with real work — never leaping straight to 65%
+/// and never parking stuck at 99%!
+fn ai_stage_progress_bounds(status: &str) -> (f32, f32) {
+    let s = status.trim();
+    if s.starts_with("Syncing") || s.starts_with("Fetching") {
+        (2.0, 14.0)
+    } else if s.starts_with("Loading translator") {
+        (14.0, 22.0)
+    } else if s.starts_with("Loading voice") {
+        (22.0, 32.0)
+    } else if s.starts_with("Removing original voice") {
+        (32.0, 50.0)
+    } else if s.starts_with("Cloning speaker voice") {
+        (50.0, 60.0)
+    } else if s.starts_with("Listening") {
+        (60.0, 68.0)
+    } else if s.starts_with("Translating") {
+        (68.0, 76.0)
+    } else if s.starts_with("Cloning voice")
+        || s.starts_with("Dubbing voice")
+        || s.starts_with("Generating ")
+    {
+        // Parse `(k/N)` to advance smoothly across 76%..95%!
+        if let Some(lp) = s.find('(') {
+            if let Some(rp) = s[lp..].find(')') {
+                if let Some((a, b)) = s[lp + 1..lp + rp].split_once('/') {
+                    if let (Ok(k), Ok(n)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
+                        let frac = (k / n.max(1.0)).clamp(0.0, 1.0);
+                        let lo = 76.0 + frac * 17.0;
+                        let hi = (lo + 17.0 / n.max(1.0)).min(95.0);
+                        return (lo, hi);
+                    }
+                }
+            }
+        }
+        (76.0, 94.0)
+    } else if s.starts_with("Preparing next scene") {
+        (58.0, 94.0)
+    } else if s.starts_with("Buffering dub") {
+        // Parse `(Xs / Ys)` for smooth adaptive pre-buffer progress (78%..97%)
+        if let Some(lp) = s.find('(') {
+            if let Some(rp) = s[lp..].find(')') {
+                if let Some((a, b)) = s[lp + 1..lp + rp].split_once('/') {
+                    let a_n = a.trim().trim_end_matches('s').parse::<f32>().ok();
+                    let b_n = b.trim().trim_end_matches('s').parse::<f32>().ok();
+                    if let (Some(cur), Some(tot)) = (a_n, b_n) {
+                        let frac = (cur / tot.max(1.0)).clamp(0.0, 1.0);
+                        let lo = 78.0 + frac * 17.0;
+                        return (lo, (lo + 4.0).min(97.0));
+                    }
+                }
+            }
+        }
+        (78.0, 96.0)
+    } else if s.starts_with("Mixing") {
+        (94.0, 98.0)
+    } else {
+        (1.0, 12.0)
+    }
+}
+
+/// Exact GPU port of `twin_trace_counter(1).html`:
+/// - Transparent background (floats cleanly over full-screen frosted blur, NO dark box!)
+/// - Razor-thin `"thin"` system font digits matching the hairline square bars
+/// - Smooth NumberFlow rolling vertical odometer digits (0..100) with edge fade mask
+/// - Smooth stage-driven progress (never jumps straight to 65, never stalls at 99)
+/// - Cubic Hermite finish glide from live velocities -> soft fill sealing the square at 100!
+struct TwinTraceCounter {
+    started_at: f64,
+    value: f32,
+    slot_vis: [f32; 3],  // [ones, tens, hundreds] visibility 0..1
+    digit_pos: [f32; 3], // smoothed vertical digit position 0..9
+    done_at: Option<f64>,
+    frozen: [(f32, f32, f32, f32); 2], // (a0, b0, va, vb) in normalized perimeter units
+}
+
+impl TwinTraceCounter {
+    fn new() -> Self {
+        Self {
+            started_at: 0.0,
+            value: 0.0,
+            slot_vis: [1.0, 0.0, 0.0],
+            digit_pos: [0.0; 3],
+            done_at: None,
+            frozen: [(0.0, 0.0, 0.0, 0.0); 2],
+        }
+    }
+
+    fn reset(&mut self, now_s: f64, _est_real_dur: f32) {
+        self.started_at = now_s;
+        self.value = 0.0;
+        self.slot_vis = [1.0, 0.0, 0.0];
+        self.digit_pos = [0.0; 3];
+        self.done_at = None;
+    }
+
+    /// Triggers the cubic Hermite glide-to-rest + soft square fill animation (F = 1.9s) and rolls to 100!
+    fn trigger_finish(&mut self, now_s: f64) {
+        if self.done_at.is_some() {
+            return;
+        }
+        let e = (now_s - self.started_at).max(0.0);
+        self.done_at = Some(e);
+        self.value = 100.0;
+        for (i, off) in [0.0_f32, 0.5_f32].iter().enumerate() {
+            let (a0, b0) = twin_trace_arc_norm(e, *off);
+            let (a1, b1) = twin_trace_arc_norm(e + 0.02, *off);
+            self.frozen[i] = (a0, b0, (a1 - a0) / 0.02, (b1 - b0) / 0.02);
+        }
+    }
+
+    fn is_finish_complete(&self, now_s: f64, hold_secs: f64) -> bool {
+        if let Some(da) = self.done_at {
+            let e = (now_s - self.started_at).max(0.0);
+            e - da >= 1.9 + hold_secs
+        } else {
+            false
+        }
+    }
+
+    fn update_digits(&mut self, dt: f32) {
+        let shown = self.value.round().clamp(0.0, 100.0) as u32;
+        let len = if shown >= 100 {
+            3
+        } else if shown >= 10 {
+            2
+        } else {
+            1
+        };
+        let digits = [
+            (shown % 10) as f32,
+            ((shown / 10) % 10) as f32,
+            ((shown / 100) % 10) as f32,
+        ];
+        // Smooth NumberFlow cubic-bezier(.2,.9,.2,1)-feel spring easing
+        let d_speed = if self.done_at.is_some() { 8.5 } else { 5.8 };
+        let d_k = 1.0 - (-dt * d_speed).exp();
+        let w_k = 1.0 - (-dt * 7.5).exp();
+        for p in 0..3 {
+            let on = p < len;
+            let tv = if on { 1.0 } else { 0.0 };
+            self.slot_vis[p] += (tv - self.slot_vis[p]) * w_k;
+            if on {
+                self.digit_pos[p] += (digits[p] - self.digit_pos[p]) * d_k;
+            }
+        }
+    }
+
+    /// Drives the counter from exact real percent (`0..=100`, e.g. model downloads) or smooth
+    /// bounded crawl (`None`, e.g. initial stream buffering — never shoots to 65 or parks at 99).
+    fn tick(&mut self, now_s: f64, dt: f32, real_pct: Option<f32>) {
+        if self.started_at <= 0.0 {
+            self.reset(now_s, 14.0);
+        }
+        if self.done_at.is_some() {
+            self.value = 100.0;
+        } else if let Some(rp) = real_pct {
+            let clamped = rp.clamp(0.0, 100.0);
+            let step = 1.0 - (-dt * 5.0).exp();
+            self.value += (clamped - self.value) * step;
+            if clamped >= 99.5 {
+                self.trigger_finish(now_s);
+            }
+        } else {
+            // Smooth calm climb up to 88% (never blasting to 65 in 1s or stalling at 99!)
+            let e = (now_s - self.started_at).max(0.0) as f32;
+            let target = 88.0 * (1.0 - (-e / 4.2).exp());
+            self.value = self.value.max(target).min(88.0);
+        }
+        self.update_digits(dt);
+    }
+
+    /// Drives the counter smoothly from real AI pipeline stage bounds `(stage_lo, stage_hi)`!
+    fn tick_staged(&mut self, now_s: f64, dt: f32, stage_lo: f32, stage_hi: f32) {
+        if self.started_at <= 0.0 {
+            self.reset(now_s, 20.0);
+        }
+        if self.done_at.is_some() {
+            self.value = 100.0;
+        } else {
+            let cap = stage_hi.clamp(stage_lo, 98.0);
+            if self.value < stage_lo {
+                // Smooth readable glide up to the new stage floor (~14%/s so rolling digits are clearly visible!)
+                self.value = (self.value + dt * 14.0).min(stage_lo);
+            } else if self.value < cap - 0.4 {
+                // Gentle continuous asymptotic crawl within the active stage (never freezes, never hits 99 early!)
+                let rem = cap - self.value;
+                self.value += (rem * 0.14 * dt).min(dt * 2.2);
+            }
+        }
+        self.update_digits(dt);
+    }
+
+    fn paint(
+        &self,
+        p: &egui::Painter,
+        _blur: &Option<Arc<GpuBlur>>,
+        center: Pos2,
+        half: f32,
+        now_s: f64,
+        alpha: f32,
+    ) {
+        if alpha <= 0.01 {
+            return;
+        }
+        let scale = (half / 44.0).clamp(0.35, 1.5);
+        let side = 2.0 * half;
+        let e = (now_s - self.started_at).max(0.0);
+        let col = Color32::from_rgb(245, 244, 237);
+
+        // 1. Faint sharp square rail (alpha = 0.12) — transparent background, NO box!
+        p.rect_stroke(
+            Rect::from_center_size(center, Vec2::splat(side)),
+            CornerRadius::ZERO,
+            Stroke::new(
+                (1.3 * scale).max(1.0),
+                Color32::from_rgba_unmultiplied(
+                    col.r(),
+                    col.g(),
+                    col.b(),
+                    (0.12 * alpha * 255.0) as u8,
+                ),
+            ),
+            egui::StrokeKind::Middle,
+        );
+
+        // 2. Twin trace (strictly separated arcs!) OR Hermite glide-to-rest + soft fill at 100%!
+        if let Some(done_e) = self.done_at {
+            const F_DUR: f32 = 1.9;
+            let k = ((e - done_e) as f32 / F_DUR).clamp(0.0, 1.0);
+            let k2 = k * k;
+            let k3 = k2 * k;
+            let h00 = 2.0 * k3 - 3.0 * k2 + 1.0;
+            let h10 = k3 - 2.0 * k2 + k;
+            let h01 = -2.0 * k3 + 3.0 * k2;
+            let u_fill = ((k - 0.5) / 0.5).clamp(0.0, 1.0);
+            let fill = u_fill * u_fill * (3.0 - 2.0 * u_fill);
+            let lw = (2.2 - 0.4 * fill) * scale;
+            for &(a0, b0, va, vb) in &self.frozen {
+                let ta = a0 + va * F_DUR * 0.5;
+                let he = (ta + 0.5).max(b0 + vb * F_DUR * 0.5);
+                let a = h00 * a0 + h10 * F_DUR * va + h01 * ta;
+                let b = h00 * b0 + h10 * F_DUR * vb + h01 * he;
+                draw_twin_trace_arc_range(p, center, half, a, b, alpha, fill, lw, col);
+            }
+        } else {
+            let lw = (2.1 * scale).max(1.35);
+            for off in [0.0_f32, 0.5_f32] {
+                let (a, b) = twin_trace_arc_norm(e, off);
+                draw_twin_trace_arc_range(p, center, half, a, b, alpha, 0.0, lw, col);
+            }
+        }
+
+        // 3. Razor-thin NumberFlow-style rolling odometer digits centered inside the sharp square
+        let fs = (34.0 * scale).clamp(16.0, 42.0);
+        let thin_font = FontId::new(fs, egui::FontFamily::Name("thin".into()));
+        let slot_base_w = fs * 0.56;
+        let slot_h = fs * 1.12;
+        let widths = [
+            slot_base_w * smoothstep(self.slot_vis[2]),
+            slot_base_w * smoothstep(self.slot_vis[1]),
+            slot_base_w * smoothstep(self.slot_vis[0]),
+        ];
+        let total_w = widths[0] + widths[1] + widths[2];
+        let mut cur_x = center.x - total_w * 0.5;
+
+        for (draw_i, &slot_idx) in [2usize, 1, 0].iter().enumerate() {
+            let w = widths[draw_i];
+            let vis = smoothstep(self.slot_vis[slot_idx]);
+            if w > 0.5 && vis > 0.02 {
+                let slot_r = Rect::from_min_size(
+                    Pos2::new(cur_x, center.y - slot_h * 0.5),
+                    Vec2::new(w, slot_h),
+                );
+                let clipped = p.with_clip_rect(slot_r);
+                let dpos = self.digit_pos[slot_idx];
+                let d_lo = (dpos.floor() as i32 - 1).max(0);
+                let d_hi = (dpos.ceil() as i32 + 1).min(9);
+                for d in d_lo..=d_hi {
+                    let dy = (d as f32 - dpos) * fs;
+                    let norm_dist = (dy.abs() / (slot_h * 0.5)).clamp(0.0, 1.0);
+                    let edge_mask = if norm_dist > 0.56 {
+                        1.0 - ((norm_dist - 0.56) / 0.44).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let da = alpha * vis * edge_mask;
+                    if da > 0.02 {
+                        clipped.text(
+                            Pos2::new(slot_r.center().x, center.y + dy),
+                            Align2::CENTER_CENTER,
+                            format!("{d}"),
+                            thin_font.clone(),
+                            Color32::from_rgba_unmultiplied(
+                                col.r(),
+                                col.g(),
+                                col.b(),
+                                (da * 255.0) as u8,
+                            ),
+                        );
+                    }
+                }
+            }
+            cur_x += w;
+        }
+    }
+}
+
+fn rgb_to_hsv(c: Color32) -> (f32, f32, f32) {
+    let r = c.r() as f32 / 255.0;
+    let g = c.g() as f32 / 255.0;
+    let b = c.b() as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let s = if max <= 0.0001 { 0.0 } else { d / max };
+    let h = if d <= 0.0001 {
+        0.0
+    } else if (max - r).abs() < 0.0001 {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if (max - g).abs() < 0.0001 {
+        (((b - r) / d) + 2.0) / 6.0
+    } else {
+        (((r - g) / d) + 4.0) / 6.0
+    };
+    (h.clamp(0.0, 1.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+fn parse_hex_color(s: &str) -> Option<Color32> {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn color_gradient_bar(
+    ui: &mut egui::Ui,
+    w: f32,
+    val: f32,
+    min: f32,
+    max: f32,
+    stops: &[Color32],
+) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::click_and_drag());
+    let bar = Rect::from_center_size(rect.center(), Vec2::new(w, 8.0));
+    let n = stops.len().max(2);
+    let seg_w = bar.width() / (n - 1) as f32;
+    for i in 0..(n - 1) {
+        let seg = Rect::from_min_size(
+            Pos2::new(bar.left() + seg_w * i as f32, bar.top()),
+            Vec2::new(seg_w + 0.5, bar.height()),
+        );
+        paint_fade_h(ui.painter(), seg, stops[i], stops[i + 1]);
+    }
+    let frac = ((val - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
+    let mx = bar.left() + bar.width() * frac;
+    ui.painter().rect_filled(
+        Rect::from_center_size(Pos2::new(mx, bar.center().y), Vec2::new(4.0, 12.0)),
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+    );
+    ui.painter().rect_filled(
+        Rect::from_center_size(Pos2::new(mx, bar.center().y), Vec2::new(2.0, 12.0)),
+        CornerRadius::ZERO,
+        Color32::WHITE,
+    );
+    if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+        let px = resp.interact_pointer_pos().unwrap().x;
+        let f = ((px - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+        return Some(min + f * (max - min));
+    }
+    None
+}
+
+fn draw_modern_gear(p: &egui::Painter, r: Rect, col: Color32) {
+    let c = r.center();
+    let rad = 6.8_f32;
+    let pts: Vec<Pos2> = (0..6)
+        .map(|i| {
+            let a = (i as f32) * (std::f32::consts::TAU / 6.0) - std::f32::consts::FRAC_PI_6;
+            Pos2::new(c.x + a.cos() * rad, c.y + a.sin() * rad)
+        })
+        .collect();
+    p.add(Shape::closed_line(pts, Stroke::new(1.5_f32, col)));
+    p.circle_stroke(c, 2.2, Stroke::new(1.4_f32, col));
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Color32 {
+    let h = (h % 1.0 + 1.0) % 1.0 * 6.0;
+    let i = h.floor() as i32;
+    let f = h - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    let (r, g, b) = match i {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
+}
+
+/// Reusable animated surface for Background & Card Wallpaper: supports static images/SVGs,
+/// animated GIFs, looping video clips (sampled frames), or solid in-app picked colors.
+struct SurfaceMedia {
+    frames: Vec<(TextureHandle, f32)>, // (texture, delay_secs)
+    frame_idx: usize,
+    last_advance: Instant,
+    solid: Option<Color32>,
+}
+
+impl SurfaceMedia {
+    fn none() -> Self {
+        Self {
+            frames: Vec::new(),
+            frame_idx: 0,
+            last_advance: Instant::now(),
+            solid: None,
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        !self.frames.is_empty() || self.solid.is_some()
+    }
+
+    fn current_tex(&mut self, ctx: &egui::Context) -> Option<&TextureHandle> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        if self.frames.len() > 1 {
+            let delay = self.frames[self.frame_idx].1.max(0.03);
+            if self.last_advance.elapsed().as_secs_f32() >= delay {
+                self.frame_idx = (self.frame_idx + 1) % self.frames.len();
+                self.last_advance = Instant::now();
+            }
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        Some(&self.frames[self.frame_idx].0)
+    }
+}
+
+/// Decodes any image, SVG, animated GIF, or video clip (up to 48 looped frames) into frames.
+fn decode_surface_frames(path: &Path, max_dim: u32) -> Vec<(ColorImage, f32)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "gif" {
+        if let Ok(file) = std::fs::File::open(path) {
+            use image::AnimationDecoder;
+            if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)) {
+                let mut out = Vec::new();
+                for f in dec.into_frames().take(60).flatten() {
+                    let (num, den) = f.delay().numer_denom_ms();
+                    let secs = (num as f32 / den.max(1) as f32 / 1000.0).clamp(0.04, 0.5);
+                    let dyn_img = image::DynamicImage::ImageRgba8(f.into_buffer());
+                    let resized = if dyn_img.width().max(dyn_img.height()) > max_dim {
+                        dyn_img.thumbnail(max_dim, max_dim)
+                    } else {
+                        dyn_img
+                    };
+                    let rgba = resized.to_rgba8();
+                    out.push((
+                        ColorImage::from_rgba_unmultiplied(
+                            [rgba.width() as usize, rgba.height() as usize],
+                            rgba.as_raw(),
+                        ),
+                        secs,
+                    ));
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+
+    if is_video_ext(path) {
+        // Extract up to 48 smooth looped frames (12 fps, 4s) via ffmpeg into temp dir
+        let tmp = std::env::temp_dir().join(format!(
+            "streamd_bgvid_{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let pattern = tmp.join("f_%03d.jpg");
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-i",
+                &path.to_string_lossy(),
+                "-t",
+                "4",
+                "-vf",
+                &format!("fps=12,scale='min(iw,{max_dim})':-2"),
+                "-q:v",
+                "5",
+                &pattern.to_string_lossy(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .map_or(false, |s| s.success());
+        let mut out = Vec::new();
+        if ok {
+            let mut paths: Vec<PathBuf> = std::fs::read_dir(&tmp)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .collect();
+            paths.sort();
+            for p in paths.into_iter().take(48) {
+                if let Ok(img) = image::open(&p) {
+                    let rgba = img.to_rgba8();
+                    out.push((
+                        ColorImage::from_rgba_unmultiplied(
+                            [rgba.width() as usize, rgba.height() as usize],
+                            rgba.as_raw(),
+                        ),
+                        1.0 / 12.0,
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    decode_any_photo(path, max_dim)
+        .map(|ci| vec![(ci, 1.0)])
+        .unwrap_or_default()
 }
 
 fn more_options_row(ui: &mut egui::Ui, width: f32, label: &str) -> bool {
@@ -1002,12 +2153,100 @@ fn labeled_bar(
     (changed, reset)
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum MediaKind {
     Video,
     Audio,
     Photo,
     Folder,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedItem {
+    name: String,
+    source: String,
+    kind: MediaKind,
+    is_local: bool,
+    position: f64,
+    duration: f64,
+    #[serde(default)]
+    last_idx: usize,
+    #[serde(default)]
+    children: Vec<SavedItem>,
+}
+
+fn library_state_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Library/Application Support/streamd");
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("streamd");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".config/streamd");
+    let _ = std::fs::create_dir_all(&base);
+    base.join("library.json")
+}
+
+fn thumb_cache_dir() -> PathBuf {
+    let dir = library_state_path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("thumbs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn thumb_cache_path(source: &str, is_poster: bool) -> PathBuf {
+    // Deterministic 64-bit FNV-1a hash so cached thumbnails survive restarts across all platforms
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in source.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let kind = if is_poster { "poster" } else { "resume" };
+    thumb_cache_dir().join(format!("{h:016x}_{kind}.jpg"))
+}
+
+fn save_cached_thumb_async(source: String, is_poster: bool, ci: &ColorImage) {
+    let w = ci.size[0] as u32;
+    let h = ci.size[1] as u32;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for px in &ci.pixels {
+        rgb.push(px.r());
+        rgb.push(px.g());
+        rgb.push(px.b());
+    }
+    let path = thumb_cache_path(&source, is_poster);
+    std::thread::spawn(move || {
+        if let Some(img) = image::RgbImage::from_raw(w, h, rgb) {
+            let _ = img.save_with_format(&path, image::ImageFormat::Jpeg);
+        }
+    });
+}
+
+fn delete_cached_thumbs(source: &str) {
+    let _ = std::fs::remove_file(thumb_cache_path(source, true));
+    let _ = std::fs::remove_file(thumb_cache_path(source, false));
+}
+
+fn clear_all_cached_thumbs() {
+    if let Ok(rd) = std::fs::read_dir(thumb_cache_dir()) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1018,20 +2257,56 @@ struct LibraryItem {
     is_local: bool,
     position: f64,
     duration: f64,
+    last_idx: usize, // remembered exact file index inside this folder
     poster_thumb: Option<TextureHandle>, // shown when card is on side peek (or folder cover)
     resume_thumb: Option<TextureHandle>, // exact paused frame shown when card is focused in center
-    children: Vec<LibraryItem>,          // isolated items when kind == MediaKind::Folder
+    children: Vec<LibraryItem>, // isolated items when kind == MediaKind::Folder
+}
+
+impl LibraryItem {
+    fn to_saved(&self) -> SavedItem {
+        SavedItem {
+            name: self.name.clone(),
+            source: self.source.clone(),
+            kind: self.kind.clone(),
+            is_local: self.is_local,
+            position: self.position,
+            duration: self.duration,
+            last_idx: self.last_idx,
+            children: self.children.iter().map(Self::to_saved).collect(),
+        }
+    }
+
+    fn from_saved(s: SavedItem) -> Self {
+        Self {
+            name: s.name,
+            source: s.source,
+            kind: s.kind,
+            is_local: s.is_local,
+            position: s.position,
+            duration: s.duration,
+            last_idx: s.last_idx,
+            poster_thumb: None,
+            resume_thumb: None,
+            children: s.children.into_iter().map(Self::from_saved).collect(),
+        }
+    }
 }
 
 struct PhotoViewer {
     source: String,
     title: String,
     tex: Option<TextureHandle>,
+    prev_tex: Option<TextureHandle>,
+    crossfade_start: Instant,
     zoom: f32,
+    pan: Vec2,
     rotate_deg: i64,
     slideshow: bool,
     interval_secs: f32,
     slide_started: Instant,
+    morph_start: Instant,
+    closing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1039,6 +2314,7 @@ enum OptTab {
     Audio,
     Subs,
     Video,
+    Chapters,
 }
 
 impl OptTab {
@@ -1047,6 +2323,7 @@ impl OptTab {
             OptTab::Audio => 0.0,
             OptTab::Subs => 1.0,
             OptTab::Video => 2.0,
+            OptTab::Chapters => 3.0,
         }
     }
 }
@@ -1067,6 +2344,8 @@ struct StreamdApp {
     seed_file: Option<PathBuf>,
     opening: bool,
     open_rx: Option<mpsc::Receiver<anyhow::Result<SessionMeta>>>,
+    offline_save_rx: Option<mpsc::Receiver<Result<f32, String>>>,
+    offline_save_pct: Option<f32>,
     err_msg: String,
     library: Vec<LibraryItem>,
     active_folder: Option<usize>,
@@ -1075,11 +2354,61 @@ struct StreamdApp {
     folder_carousel_target: usize,
     folder_carousel_pos: f32,
     scroll_accum: f32,
-    dismiss_y: f32,
     last_scroll_step: Instant,
+    hold_card: Option<(usize, Instant)>,
+    card_menu_idx: Option<usize>,
+    card_menu_visual_idx: Option<usize>,
+    card_menu_t: f32,
+    removing_card: Option<(usize, Instant)>,
+    settings_open: bool,
+    settings_t: f32,
+    home_btn_t: f32,
+    search_open: bool,
+    search_t: f32,
+    search_query: String,
+    search_carousel_target: usize,
+    search_carousel_pos: f32,
+    bg_surface: SurfaceMedia,
+    card_surface: SurfaceMedia,
+    surface_rx: mpsc::Receiver<(bool, Vec<(ColorImage, f32)>)>, // (is_bg, frames)
+    surface_tx: mpsc::Sender<(bool, Vec<(ColorImage, f32)>)>,
+    color_picker_target: Option<bool>, // Some(true)=Background, Some(false)=Card Wallpaper
+    color_picker_visual: Option<bool>,
+    picker_t: f32,
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
+    picker_hex: String,
+    show_reflections: bool,
+    soft_reflection_edges: bool,
+    ai: ai::AiManager,
+    ai_modal_open: bool,
+    ai_modal_t: f32,
+    active_dub_start: f64,
+    active_dub_end: f64,
+    pending_dub: Option<(PathBuf, f64)>,
+    load_overlay_t: f32,
+    dub_overlay_t: f32,
+    dub_waiting_pause: bool,
+    dub_finishing: bool,
+    dub_failed: Option<String>,
+    dub_counter: TwinTraceCounter,
+    dl_counter: TwinTraceCounter,
+    dl_speed_hist: Vec<(f32, f32)>,
+    dl_graph_ym: f32,
+    dl_last_sample: Instant,
+    load_counter: TwinTraceCounter,
+    clear_confirm_since: Option<Instant>,
+    clear_confirm_clicks: u8,
+    clear_confirm_t: f32,
+    home_toast: Option<(String, Instant)>,
+    thumb_blend: HashMap<String, f32>,
     expand_t: f32,
     morph_start: Instant,
+    video_fade_in: Instant,
+    pending_video_fade: bool,
     home_entered_at: Instant,
+    folder_entered_at: Instant,
     player_open: bool,
     closing_morph: bool,
     pending_close_since: Option<Instant>,
@@ -1088,6 +2417,7 @@ struct StreamdApp {
     pending_resume_pos: Option<f64>,
     card_thumb_rx: mpsc::Receiver<(String, bool, ColorImage)>, // (source, is_poster, image)
     card_thumb_tx: mpsc::Sender<(String, bool, ColorImage)>,
+    thumb_requested: HashSet<String>,
     photo_viewer: Option<PhotoViewer>,
     photo_rx: mpsc::Receiver<(String, ColorImage)>,
     photo_tx: mpsc::Sender<(String, ColorImage)>,
@@ -1141,6 +2471,10 @@ struct StreamdApp {
     studio_tab: Option<OptTab>,
     studio_t: f32,
     is_fullscreen: bool,
+    mini_player: bool,
+    mini_apply_frames: u8,
+    pre_mini_size: Option<Vec2>,
+    pre_mini_pos: Option<Pos2>,
 
     // Text-only HUD
     hud_text: Option<String>,
@@ -1197,6 +2531,7 @@ impl StreamdApp {
         let (thumb_tx, thumb_rx) = mpsc::channel();
         let (card_thumb_tx, card_thumb_rx) = mpsc::channel();
         let (photo_tx, photo_rx) = mpsc::channel();
+        let (surface_tx, surface_rx) = mpsc::channel();
 
         let mut app = Self {
             engine,
@@ -1212,6 +2547,8 @@ impl StreamdApp {
             seed_file: None,
             opening: false,
             open_rx: None,
+            offline_save_rx: None,
+            offline_save_pct: None,
             err_msg: String::new(),
             library: Vec::new(),
             active_folder: None,
@@ -1220,11 +2557,61 @@ impl StreamdApp {
             folder_carousel_target: 0,
             folder_carousel_pos: 0.0,
             scroll_accum: 0.0,
-            dismiss_y: 0.0,
             last_scroll_step: Instant::now() - Duration::from_secs(1),
+            hold_card: None,
+            card_menu_idx: None,
+            card_menu_visual_idx: None,
+            card_menu_t: 0.0,
+            removing_card: None,
+            settings_open: false,
+            settings_t: 0.0,
+            home_btn_t: 0.0,
+            search_open: false,
+            search_t: 0.0,
+            search_query: String::new(),
+            search_carousel_target: 0,
+            search_carousel_pos: 0.0,
+            bg_surface: SurfaceMedia::none(),
+            card_surface: SurfaceMedia::none(),
+            surface_rx,
+            surface_tx,
+            color_picker_target: None,
+            color_picker_visual: None,
+            picker_t: 0.0,
+            picker_h: 0.6,
+            picker_s: 0.4,
+            picker_v: 0.12,
+            picker_hex: "#12151F".into(),
+            show_reflections: true,
+            soft_reflection_edges: true,
+            ai: ai::AiManager::new(),
+            ai_modal_open: false,
+            ai_modal_t: 0.0,
+            active_dub_start: 0.0,
+            active_dub_end: 0.0,
+            pending_dub: None,
+            load_overlay_t: 0.0,
+            dub_overlay_t: 0.0,
+            dub_waiting_pause: false,
+            dub_finishing: false,
+            dub_failed: None,
+            dub_counter: TwinTraceCounter::new(),
+            dl_counter: TwinTraceCounter::new(),
+            dl_speed_hist: Vec::new(),
+            dl_graph_ym: 14.0,
+            dl_last_sample: Instant::now(),
+            load_counter: TwinTraceCounter::new(),
+            clear_confirm_since: None,
+            clear_confirm_clicks: 0,
+            clear_confirm_t: 0.0,
+            home_toast: None,
+            thumb_blend: HashMap::new(),
             expand_t: 0.0,
             morph_start: Instant::now() - Duration::from_secs(1),
+            video_fade_in: Instant::now() - Duration::from_secs(2),
+            pending_video_fade: false,
             home_entered_at: Instant::now() - Duration::from_secs(2),
+            folder_entered_at: Instant::now() - Duration::from_secs(2),
             player_open: false,
             closing_morph: false,
             pending_close_since: None,
@@ -1233,6 +2620,7 @@ impl StreamdApp {
             pending_resume_pos: None,
             card_thumb_rx,
             card_thumb_tx,
+            thumb_requested: HashSet::new(),
             photo_viewer: None,
             photo_rx,
             photo_tx,
@@ -1276,6 +2664,10 @@ impl StreamdApp {
             studio_tab: None,
             studio_t: 0.0,
             is_fullscreen: false,
+            mini_player: false,
+            mini_apply_frames: 0,
+            pre_mini_size: None,
+            pre_mini_pos: None,
             hud_text: None,
             hud_until: Instant::now(),
             thumb_cache: HashMap::new(),
@@ -1288,13 +2680,15 @@ impl StreamdApp {
             hover_t: 0.0,
         };
 
+        app.load_library(&cc.egui_ctx);
+
         if let Some(arg) = initial_arg {
             let p = PathBuf::from(arg.strip_prefix("file://").unwrap_or(&arg));
             if p.is_dir() {
                 app.add_folder(p, &cc.egui_ctx);
             } else if p.is_file() {
                 if is_photo_ext(&p) {
-                    app.open_photo_path(p, false, &cc.egui_ctx);
+                    app.open_photo_path(p, false, false, &cc.egui_ctx);
                 } else {
                     app.open_local_path(p, true);
                 }
@@ -1305,6 +2699,220 @@ impl StreamdApp {
         }
 
         app
+    }
+
+    fn save_library(&self) {
+        let saved: Vec<SavedItem> = self.library.iter().map(LibraryItem::to_saved).collect();
+        if let Ok(json) = serde_json::to_string_pretty(&saved) {
+            let _ = std::fs::write(library_state_path(), json);
+        }
+    }
+
+    fn load_library(&mut self, ctx: &egui::Context) {
+        let Ok(raw) = std::fs::read_to_string(library_state_path()) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_str::<Vec<SavedItem>>(&raw) else {
+            return;
+        };
+        self.library = saved.into_iter().map(LibraryItem::from_saved).collect();
+        // Lazily hydrate thumbnails for restored local files & folders on background threads
+        let snapshot = self.library.clone();
+        for item in snapshot {
+            match item.kind {
+                MediaKind::Photo if item.is_local => {
+                    self.spawn_photo_thumb(
+                        item.source.clone(),
+                        PathBuf::from(&item.source),
+                        640,
+                        ctx,
+                    );
+                }
+                MediaKind::Audio if item.is_local => {
+                    self.spawn_audio_art(item.source.clone(), item.source.clone(), ctx);
+                }
+                MediaKind::Video if item.is_local => {
+                    let sec = item.position.max(3.0).round() as u64;
+                    self.spawn_card_thumb(
+                        item.source.clone(),
+                        String::new(),
+                        Some(item.source),
+                        sec,
+                        true,
+                        ctx,
+                    );
+                }
+                MediaKind::Folder => {
+                    let cover_idx = item.last_idx.min(item.children.len().saturating_sub(1));
+                    if let Some(cover) = item.children.get(cover_idx) {
+                        if cover.kind == MediaKind::Photo {
+                            self.spawn_photo_thumb(
+                                item.source.clone(),
+                                PathBuf::from(&cover.source),
+                                640,
+                                ctx,
+                            );
+                        } else if cover.kind == MediaKind::Audio {
+                            self.spawn_audio_art(item.source.clone(), cover.source.clone(), ctx);
+                        } else if cover.is_local {
+                            self.spawn_card_thumb(
+                                item.source.clone(),
+                                String::new(),
+                                Some(cover.source.clone()),
+                                3,
+                                true,
+                                ctx,
+                            );
+                        }
+                    }
+                    let lo = cover_idx.saturating_sub(4);
+                    let hi = (cover_idx + 8).min(item.children.len());
+                    for ch in &item.children[lo..hi] {
+                        if ch.kind == MediaKind::Photo {
+                            self.spawn_photo_thumb(
+                                ch.source.clone(),
+                                PathBuf::from(&ch.source),
+                                640,
+                                ctx,
+                            );
+                        } else if ch.kind == MediaKind::Audio {
+                            self.spawn_audio_art(ch.source.clone(), ch.source.clone(), ctx);
+                        } else if ch.is_local {
+                            self.spawn_card_thumb(
+                                ch.source.clone(),
+                                String::new(),
+                                Some(ch.source.clone()),
+                                3,
+                                true,
+                                ctx,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Lazily loads thumbnails for any visible items around `center_idx` (works for 700+ item folders!).
+    fn hydrate_visible_thumbs(
+        &mut self,
+        items: &[LibraryItem],
+        center_idx: usize,
+        ctx: &egui::Context,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let lo = center_idx.saturating_sub(5);
+        let hi = (center_idx + 6).min(items.len());
+        let to_load: Vec<LibraryItem> = items[lo..hi]
+            .iter()
+            .filter(|it| {
+                it.poster_thumb.is_none()
+                    && it.resume_thumb.is_none()
+                    && !self.thumb_requested.contains(&it.source)
+            })
+            .cloned()
+            .collect();
+
+        for it in to_load {
+            self.thumb_requested.insert(it.source.clone());
+            // First load persisted poster + resume thumbnails from disk cache (keeps ALL links &
+            // video frames permanently stored until the item is removed!)
+            let p_cache = thumb_cache_path(&it.source, true);
+            let r_cache = thumb_cache_path(&it.source, false);
+            let has_p_cache = p_cache.exists();
+            let has_r_cache = r_cache.exists();
+            if has_p_cache || has_r_cache {
+                let tx = self.card_thumb_tx.clone();
+                let egui_ctx = ctx.clone();
+                let src_key = it.source.clone();
+                std::thread::spawn(move || {
+                    for (is_poster, path) in [(true, p_cache), (false, r_cache)] {
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            if let Ok(img) = image::load_from_memory(&bytes) {
+                                let rgba = img.to_rgba8();
+                                let ci = ColorImage::from_rgba_unmultiplied(
+                                    [rgba.width() as usize, rgba.height() as usize],
+                                    rgba.as_raw(),
+                                );
+                                let _ = tx.send((src_key.clone(), is_poster, ci));
+                                egui_ctx.request_repaint();
+                            }
+                        }
+                    }
+                });
+                if has_p_cache {
+                    // For YouTube items, ensure we have the official cover thumbnail (upgrades any old mid-video capture!)
+                    if !it.is_local && engine::extract_youtube_id(&it.source).is_some() {
+                        self.spawn_youtube_poster(it.source.clone(), ctx);
+                    }
+                    continue;
+                }
+            }
+            if !it.is_local && engine::extract_youtube_id(&it.source).is_some() {
+                self.spawn_youtube_poster(it.source.clone(), ctx);
+                continue;
+            }
+            match it.kind {
+                MediaKind::Photo if it.is_local => {
+                    self.spawn_photo_thumb(it.source.clone(), PathBuf::from(&it.source), 640, ctx);
+                }
+                MediaKind::Audio if it.is_local => {
+                    self.spawn_audio_art(it.source.clone(), it.source.clone(), ctx);
+                }
+                MediaKind::Video if it.is_local => {
+                    let sec = it.position.max(3.0).round() as u64;
+                    self.spawn_card_thumb(
+                        it.source.clone(),
+                        String::new(),
+                        Some(it.source),
+                        sec,
+                        true,
+                        ctx,
+                    );
+                }
+                MediaKind::Folder => {
+                    let c_idx = it.last_idx.min(it.children.len().saturating_sub(1));
+                    if let Some(cover) = it.children.get(c_idx) {
+                        if cover.kind == MediaKind::Photo {
+                            self.spawn_photo_thumb(
+                                it.source.clone(),
+                                PathBuf::from(&cover.source),
+                                640,
+                                ctx,
+                            );
+                        } else if cover.kind == MediaKind::Audio {
+                            self.spawn_audio_art(it.source.clone(), cover.source.clone(), ctx);
+                        } else if cover.is_local {
+                            self.spawn_card_thumb(
+                                it.source.clone(),
+                                String::new(),
+                                Some(cover.source.clone()),
+                                3,
+                                true,
+                                ctx,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn load_surface_async(&self, path: PathBuf, is_bg: bool, ctx: &egui::Context) {
+        let tx = self.surface_tx.clone();
+        let egui_ctx = ctx.clone();
+        let max_dim = if is_bg { 1920 } else { 960 };
+        std::thread::spawn(move || {
+            let frames = decode_surface_frames(&path, max_dim);
+            if !frames.is_empty() {
+                let _ = tx.send((is_bg, frames));
+                egui_ctx.request_repaint();
+            }
+        });
     }
 
     fn flash(&mut self, msg: impl Into<String>) {
@@ -1352,7 +2960,7 @@ impl StreamdApp {
         if query.trim().is_empty() {
             return;
         }
-        self.lyrics_msg = "Searching…".into();
+        self.lyrics_msg.clear();
         let eng = self.engine.clone();
         let (tx, rx) = mpsc::channel();
         self.lyrics_rx = Some(rx);
@@ -1409,6 +3017,7 @@ impl StreamdApp {
                 is_local: true,
                 position: 0.0,
                 duration: 0.0,
+                last_idx: 0,
                 poster_thumb: None,
                 resume_thumb: None,
                 children: Vec::new(),
@@ -1458,6 +3067,7 @@ impl StreamdApp {
                     is_local: true,
                     position: 0.0,
                     duration: 0.0,
+                    last_idx: 0,
                     poster_thumb: None,
                     resume_thumb: None,
                     children,
@@ -1466,13 +3076,25 @@ impl StreamdApp {
             self.carousel_target = 1;
         }
         self.carousel_pos = self.carousel_target as f32;
-        // Open straight into the isolated folder Cover Flow!
-        self.active_folder = Some(self.carousel_target - 1);
-        self.folder_carousel_target = 0;
-        self.folder_carousel_pos = 0.0;
+        let fi = self.carousel_target - 1;
+        let saved_idx = self
+            .library
+            .get(fi)
+            .map(|f| f.last_idx.min(f.children.len().saturating_sub(1)))
+            .unwrap_or(0);
+        self.active_folder = Some(fi);
+        self.folder_carousel_target = saved_idx;
+        self.folder_carousel_pos = saved_idx as f32;
+        self.save_library();
     }
 
-    fn open_photo_path(&mut self, path: PathBuf, start_slideshow: bool, ctx: &egui::Context) {
+    fn open_photo_path(
+        &mut self,
+        path: PathBuf,
+        start_slideshow: bool,
+        skip_morph: bool,
+        ctx: &egui::Context,
+    ) {
         self.err_msg.clear();
         self.destroy_active_session();
         let src = path.to_string_lossy().into_owned();
@@ -1483,8 +3105,8 @@ impl StreamdApp {
             .to_string();
         let (title, _) = clean_title(&raw_name);
 
-        // If not inside an isolated folder, populate queue from sibling media & add to root library
-        if self.active_folder.is_none() {
+        let in_search_now = self.search_open && !self.search_query.trim().is_empty();
+        if !skip_morph && self.active_folder.is_none() && !in_search_now {
             if let Some(parent) = path.parent() {
                 let all = scan_folder_media(parent);
                 self.queue_idx = all.iter().position(|p| p == &path).unwrap_or(0);
@@ -1500,6 +3122,7 @@ impl StreamdApp {
                         is_local: true,
                         position: 0.0,
                         duration: 0.0,
+                        last_idx: 0,
                         poster_thumb: None,
                         resume_thumb: None,
                         children: Vec::new(),
@@ -1508,20 +3131,41 @@ impl StreamdApp {
                 self.carousel_target = 1;
                 self.carousel_pos = 1.0;
                 self.spawn_photo_thumb(src.clone(), path.clone(), 640, ctx);
+                self.save_library();
             }
         }
 
-        // Check if we already have a cached thumbnail to display immediately while full-res decodes
+        let already_open = skip_morph || self.photo_viewer.as_ref().map_or(false, |p| !p.closing);
+        let prev_tex = if already_open {
+            self.photo_viewer.as_ref().and_then(|p| p.tex.clone())
+        } else {
+            None
+        };
+        let prev_interval = self
+            .photo_viewer
+            .as_ref()
+            .map(|p| p.interval_secs)
+            .unwrap_or(4.0);
+
         let initial_tex = self.find_item_thumb(&src);
         self.photo_viewer = Some(PhotoViewer {
             source: src.clone(),
             title,
             tex: initial_tex,
+            prev_tex,
+            crossfade_start: Instant::now(),
             zoom: 1.0,
+            pan: Vec2::ZERO,
             rotate_deg: 0,
             slideshow: start_slideshow,
-            interval_secs: 4.0,
+            interval_secs: prev_interval,
             slide_started: Instant::now(),
+            morph_start: if already_open {
+                Instant::now() - Duration::from_secs(2)
+            } else {
+                Instant::now()
+            },
+            closing: false,
         });
         self.last_mouse_move = Instant::now();
 
@@ -1553,6 +3197,13 @@ impl StreamdApp {
         None
     }
 
+    fn has_media_queue(&self) -> bool {
+        if let Some(fi) = self.active_folder {
+            return self.library.get(fi).map_or(false, |f| f.children.len() > 1);
+        }
+        self.queue.len() > 1
+    }
+
     fn step_media_queue(&mut self, delta: isize, keep_slideshow: bool, ctx: &egui::Context) {
         if let Some(fi) = self.active_folder {
             if let Some(folder) = self.library.get(fi) {
@@ -1567,25 +3218,65 @@ impl StreamdApp {
                 let item = folder.children[next].clone();
                 let path = PathBuf::from(&item.source);
                 if item.kind == MediaKind::Photo {
-                    self.open_photo_path(path, keep_slideshow, ctx);
+                    self.open_photo_path(path, keep_slideshow, true, ctx);
                 } else {
                     self.photo_viewer = None;
                     self.open_local_path(path, false);
+                    // Stay seamlessly at fullscreen and trigger 280ms fade-in once first frame is ready!
+                    self.expand_t = 1.0;
+                    self.morph_start = Instant::now() - Duration::from_secs(2);
+                    self.pending_video_fade = true;
                 }
                 return;
             }
         }
         if self.queue.len() <= 1 {
+            // Fallback: step through playable non-folder items on Home (e.g. YouTube links & videos)
+            let playable: Vec<LibraryItem> = self
+                .library
+                .iter()
+                .filter(|x| x.kind != MediaKind::Folder)
+                .cloned()
+                .collect();
+            if playable.len() > 1 {
+                let cur_i = playable
+                    .iter()
+                    .position(|x| x.source == self.session_source)
+                    .unwrap_or(0);
+                let next_i = (cur_i as isize + delta).rem_euclid(playable.len() as isize) as usize;
+                let item = playable[next_i].clone();
+                self.pending_resume_pos = if item.position > 0.1 {
+                    Some(item.position)
+                } else {
+                    None
+                };
+                if item.kind == MediaKind::Photo && item.is_local {
+                    self.open_photo_path(PathBuf::from(item.source), keep_slideshow, true, ctx);
+                } else if item.is_local {
+                    self.photo_viewer = None;
+                    self.open_local_path(PathBuf::from(item.source), false);
+                    self.expand_t = 1.0;
+                    self.morph_start = Instant::now() - Duration::from_secs(2);
+                    self.pending_video_fade = true;
+                } else {
+                    self.photo_viewer = None;
+                    self.url = item.source;
+                    self.start_open_url();
+                }
+            }
             return;
         }
         let next = (self.queue_idx as isize + delta).rem_euclid(self.queue.len() as isize) as usize;
         self.queue_idx = next;
         let path = self.queue[next].clone();
         if is_photo_ext(&path) {
-            self.open_photo_path(path, keep_slideshow, ctx);
+            self.open_photo_path(path, keep_slideshow, true, ctx);
         } else {
             self.photo_viewer = None;
             self.open_local_path(path, false);
+            self.expand_t = 1.0;
+            self.morph_start = Instant::now() - Duration::from_secs(2);
+            self.pending_video_fade = true;
         }
     }
 
@@ -1602,7 +3293,9 @@ impl StreamdApp {
 
         self.opening = true;
         self.err_msg.clear();
+        let saved_resume = self.pending_resume_pos;
         self.destroy_active_session();
+        self.pending_resume_pos = saved_resume;
         self.queue.clear();
         self.queue_idx = 0;
         let req = OpenReq {
@@ -1620,36 +3313,77 @@ impl StreamdApp {
         });
     }
 
+    fn start_save_offline(&mut self, sess_id: Option<String>, url: String, suggested_name: &str) {
+        if self.offline_save_rx.is_some() || url.trim().is_empty() {
+            return;
+        }
+        let clean_stem: String = suggested_name
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                _ => c,
+            })
+            .take(80)
+            .collect();
+        let default_name = if clean_stem.trim().is_empty() {
+            "video.mp4".to_string()
+        } else if clean_stem.contains('.') {
+            clean_stem
+        } else {
+            format!("{clean_stem}.mp4")
+        };
+        if let Some(dest) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            let req = OpenReq {
+                url,
+                referer: self.referer.clone(),
+                cookie: self.cookie.clone(),
+                user_agent: self.user_agent.clone(),
+                seed_file: self.seed_file.clone(),
+            };
+            let (tx, rx) = mpsc::channel();
+            self.offline_save_rx = Some(rx);
+            self.offline_save_pct = Some(0.0);
+            self.engine.save_offline(sess_id, req, dest, tx);
+        }
+    }
+
     fn open_local_path(&mut self, path: PathBuf, discover_siblings: bool) {
         self.err_msg.clear();
+        let saved_resume = self.pending_resume_pos;
         self.destroy_active_session();
+        self.pending_resume_pos = saved_resume;
         if discover_siblings {
             let (q, idx) = sibling_videos(&path);
             self.queue = q;
             self.queue_idx = idx;
         }
         match self.engine.open_local(path) {
-            Ok(meta) => self.activate_session(meta),
+            Ok(meta) => self.activate_session(meta, discover_siblings),
             Err(e) => self.err_msg = e.to_string(),
         }
     }
 
-    fn play_queue_offset(&mut self, delta: isize) {
-        if self.queue.len() <= 1 {
-            return;
-        }
-        let next = self.queue_idx as isize + delta;
-        if next < 0 || next as usize >= self.queue.len() {
-            return;
-        }
-        self.queue_idx = next as usize;
-        let path = self.queue[self.queue_idx].clone();
-        self.thumb_gen.fetch_add(1, Relaxed);
-        self.thumb_cache.clear();
-        self.active_thumb = None;
-        self.last_thumb_bucket = -1;
-        self.open_local_path(path, false);
-        self.flash(self.title.clone());
+    fn spawn_youtube_poster(&self, source_key: String, ctx: &egui::Context) {
+        let eng = self.engine.clone();
+        let tx = self.card_thumb_tx.clone();
+        let egui_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(bytes) = eng.fetch_youtube_poster(&source_key) {
+                if let Ok(img) = image::load_from_memory(&bytes) {
+                    let rgba = img.to_rgba8();
+                    let ci = ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    );
+                    save_cached_thumb_async(source_key.clone(), true, &ci);
+                    let _ = tx.send((source_key, true, ci));
+                    egui_ctx.request_repaint();
+                }
+            }
+        });
     }
 
     fn spawn_card_thumb(
@@ -1720,7 +3454,7 @@ impl StreamdApp {
         });
     }
 
-    fn activate_session(&mut self, meta: SessionMeta) {
+    fn activate_session(&mut self, meta: SessionMeta, add_to_home: bool) {
         let (t, y) = clean_title(&meta.name);
         self.title = t.clone();
         self.year = y;
@@ -1729,8 +3463,14 @@ impl StreamdApp {
         self.sub_msg.clear();
         self.player_open = true;
         self.closing_morph = false;
-        self.expand_t = 0.0;
-        self.morph_start = Instant::now();
+        if self.mini_player {
+            self.expand_t = 1.0;
+            self.morph_start = Instant::now() - Duration::from_secs(2);
+            self.pending_video_fade = true;
+        } else {
+            self.expand_t = 0.0;
+            self.morph_start = Instant::now();
+        }
         self.poster_requested_for = None;
 
         let is_audio =
@@ -1749,7 +3489,8 @@ impl StreamdApp {
             self.url.trim().to_string()
         };
         self.session_source = source.clone();
-        if !source.is_empty() && self.active_folder.is_none() {
+        let in_search_now = self.search_open && !self.search_query.trim().is_empty();
+        if add_to_home && !source.is_empty() && self.active_folder.is_none() && !in_search_now {
             if let Some(pos_idx) = self.library.iter().position(|x| x.source == source) {
                 self.carousel_target = pos_idx + 1;
                 let it = &self.library[pos_idx];
@@ -1768,6 +3509,7 @@ impl StreamdApp {
                         is_local: meta.is_local,
                         position: 0.0,
                         duration: 0.0,
+                        last_idx: 0,
                         poster_thumb: None,
                         resume_thumb: None,
                         children: Vec::new(),
@@ -1775,6 +3517,7 @@ impl StreamdApp {
                 );
                 self.carousel_target = 1;
                 self.morph_tex = None;
+                self.save_library();
             }
             self.carousel_pos = self.carousel_target as f32;
         } else if !source.is_empty() {
@@ -1828,7 +3571,54 @@ impl StreamdApp {
         self.last_mouse_move = Instant::now();
     }
 
+    fn set_mini_player(&mut self, enable: bool, ctx: &egui::Context) {
+        if self.mini_player == enable {
+            return;
+        }
+        if enable {
+            let (inner_r, outer_r) =
+                ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+            if !self.is_fullscreen {
+                self.pre_mini_size = inner_r.map(|r| r.size());
+                self.pre_mini_pos = outer_r.map(|r| r.min);
+            }
+            if self.is_fullscreen {
+                self.is_fullscreen = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            self.opts_open = false;
+            self.studio_tab = None;
+            let ar = if self.snap.width > 0 && self.snap.height > 0 {
+                (self.snap.width as f32 / self.snap.height as f32).clamp(0.5, 2.4)
+            } else {
+                16.0 / 9.0
+            };
+            let mw = 420.0_f32;
+            let mh = (mw / ar).clamp(180.0, 360.0);
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(mw, mh)));
+            self.mini_player = true;
+            self.mini_apply_frames = 4;
+            set_macos_mini_over_fullscreen(true);
+        } else {
+            self.mini_player = false;
+            self.mini_apply_frames = 4;
+            set_macos_mini_over_fullscreen(false);
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+            let restore_sz = self.pre_mini_size.unwrap_or(Vec2::new(1120.0, 680.0));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(restore_sz));
+            if let Some(pos) = self.pre_mini_pos {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            }
+        }
+    }
+
     fn begin_close_morph(&mut self, ctx: &egui::Context) {
+        if self.mini_player {
+            self.set_mini_player(false, ctx);
+        }
         if self.closing_morph || self.pending_close_since.is_some() {
             return;
         }
@@ -1836,29 +3626,71 @@ impl StreamdApp {
         // for ~20-40ms while the exact frame texture finishes capturing so the poster thumbnail NEVER flashes!
         let exact_pos = if let Some(mpv) = &self.mpv {
             mpv.set_paused(true);
-            mpv.exact_position()
+            let p = mpv.exact_position();
+            if p > 0.0 {
+                p
+            } else {
+                self.snap.position
+            }
         } else {
             self.snap.position
         };
         self.snap.position = exact_pos;
-        if let Some(s) = self.session.clone() {
-            let src = self.session_source.clone();
-            if let Some(item) = self.library.iter_mut().find(|x| x.source == src) {
-                if !self.snap.media_title.is_empty() {
-                    item.name = self.snap.media_title.clone();
-                } else if !self.title.is_empty() {
-                    item.name = self.title.clone();
+
+        // Always persist position, duration & title for BOTH top-level items AND folder children!
+        let src = self.session_source.clone();
+        if !src.is_empty() {
+            let mut updated = false;
+            for item in &mut self.library {
+                if item.source == src {
+                    if !self.snap.media_title.is_empty() {
+                        item.name = self.snap.media_title.clone();
+                    } else if !self.title.is_empty() {
+                        item.name = self.title.clone();
+                    }
+                    if self.snap.duration > 0.0 {
+                        item.position = exact_pos.min(self.snap.duration);
+                        item.duration = self.snap.duration;
+                    }
+                    self.morph_tex = item
+                        .resume_thumb
+                        .clone()
+                        .or_else(|| item.poster_thumb.clone());
+                    updated = true;
                 }
-                if self.snap.duration > 0.0 {
-                    item.position = exact_pos.min(self.snap.duration);
-                    item.duration = self.snap.duration;
+                for ch in &mut item.children {
+                    if ch.source == src {
+                        if !self.snap.media_title.is_empty() {
+                            ch.name = self.snap.media_title.clone();
+                        } else if !self.title.is_empty() {
+                            ch.name = self.title.clone();
+                        }
+                        if self.snap.duration > 0.0 {
+                            ch.position = exact_pos.min(self.snap.duration);
+                            ch.duration = self.snap.duration;
+                        }
+                        self.morph_tex =
+                            ch.resume_thumb.clone().or_else(|| ch.poster_thumb.clone());
+                        updated = true;
+                    }
                 }
-                self.morph_tex = item
-                    .resume_thumb
-                    .clone()
-                    .or_else(|| item.poster_thumb.clone());
             }
-            let _ = s;
+            if updated {
+                self.save_library();
+            }
+        }
+
+        if self.is_audio_session {
+            // Audio tracks already have their album art; no mpv video screenshot needed!
+            self.morph_tex = self.find_item_thumb(&self.session_source);
+            self.opts_open = false;
+            self.studio_tab = None;
+            self.closing_morph = true;
+            self.morph_start = Instant::now();
+            ctx.request_repaint();
+            return;
+        }
+        if self.session.is_some() {
             self.capture_mpv_frame_async(src, ctx);
         }
         self.opts_open = false;
@@ -1867,8 +3699,28 @@ impl StreamdApp {
         ctx.request_repaint();
     }
 
+    fn current_media_title(&self) -> Option<String> {
+        if !self.snap.media_title.trim().is_empty() {
+            return Some(self.snap.media_title.trim().to_string());
+        }
+        self.library
+            .iter()
+            .find(|it| it.source == self.session_source)
+            .map(|it| it.name.clone())
+            .or_else(|| self.session.as_ref().map(|s| s.name.clone()))
+    }
+
     fn finish_close_to_home(&mut self) {
         // Keep session & .part alive in background while browsing Cover Flow (wiped on new video or exit)
+        // AND keep any active AI dubbing job running in background so the user can watch another movie!
+        if self.ai.pipeline_rx.is_some()
+            && self.ai.active_job_source.as_deref() == Some(self.session_source.as_str())
+        {
+            self.ai.background_mode.store(true, Relaxed);
+            if self.dub_waiting_pause {
+                self.home_toast = Some(("Dubbing in background".into(), Instant::now()));
+            }
+        }
         self.player_open = false;
         self.closing_morph = false;
         self.pending_close_since = None;
@@ -1878,9 +3730,28 @@ impl StreamdApp {
         self.studio_tab = None;
         self.pause_t = 0.0;
         self.pause_since = None;
+        self.load_overlay_t = 0.0;
+        self.dub_overlay_t = 0.0;
+        self.dub_waiting_pause = false;
+        self.dub_finishing = false;
+        self.dub_failed = None;
     }
 
     fn destroy_active_session(&mut self) {
+        // Do NOT kill an active AI dubbing job when switching to another video/movie —
+        // flip it to background mode so it keeps dubbing smoothly to disk!
+        if self.ai.pipeline_rx.is_some() {
+            self.ai.background_mode.store(true, Relaxed);
+        }
+        self.active_dub_start = 0.0;
+        self.active_dub_end = 0.0;
+        self.pending_dub = None;
+        self.load_overlay_t = 0.0;
+        self.dub_overlay_t = 0.0;
+        self.dub_waiting_pause = false;
+        self.dub_finishing = false;
+        self.dub_failed = None;
+        self.load_counter.started_at = 0.0;
         self.thumb_gen.fetch_add(1, Relaxed);
         if let Some(mpv) = &self.mpv {
             mpv.stop();
@@ -1933,7 +3804,7 @@ impl StreamdApp {
         }
         if !photos.is_empty() {
             let first = photos.remove(0);
-            self.open_photo_path(first, false, ctx);
+            self.open_photo_path(first, false, false, ctx);
         } else if !videos.is_empty() {
             self.photo_viewer = None;
             if self.session.is_some() {
@@ -2000,9 +3871,50 @@ impl StreamdApp {
         if !self.player_open || self.session.is_none() || ctx.wants_keyboard_input() {
             return;
         }
+        // While on the dubbing blur overlay:
+        // - Esc returns to Home while keeping dubbing running in the background!
+        // - ← / J jumps back 10s into already-dubbed audio when available!
+        if self.dub_waiting_pause || self.dub_failed.is_some() {
+            let (want_esc, want_back) = ctx.input(|i| {
+                (
+                    i.key_pressed(Key::Escape),
+                    i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::J),
+                )
+            });
+            if want_esc {
+                self.begin_close_morph(ctx);
+                return;
+            }
+            if self.dub_waiting_pause
+                && want_back
+                && self.active_dub_end > self.active_dub_start + 1.5
+            {
+                if let Some(mpv) = &self.mpv {
+                    let max_t = (self.active_dub_end - 2.5).max(self.active_dub_start);
+                    let target = (self.snap.position - 10.0)
+                        .max(self.active_dub_start)
+                        .min(max_t);
+                    mpv.seek_absolute(target);
+                    mpv.set_paused(false);
+                }
+                self.dub_waiting_pause = false;
+                self.dub_finishing = false;
+                self.flash("−10s");
+                return;
+            }
+        }
+        // Block other playback shortcuts while a full-screen blur overlay is active!
+        if self.dub_waiting_pause
+            || self.dub_finishing
+            || self.dub_failed.is_some()
+            || self.load_overlay_t > 0.1
+        {
+            return;
+        }
         let Some(mpv) = self.mpv.clone() else { return };
 
         let mut want_fs_cmd: Option<bool> = None;
+        let mut want_mini_toggle = false;
         let mut want_queue_delta: isize = 0;
 
         ctx.input(|i| {
@@ -2011,14 +3923,25 @@ impl StreamdApp {
                 self.last_mouse_move = Instant::now();
             }
             if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::J) {
-                mpv.seek_relative(-10.0);
-                self.flash("−10s");
-                self.last_mouse_move = Instant::now();
+                if self.snap.position <= 0.6 && self.has_media_queue() {
+                    want_queue_delta = -1;
+                } else {
+                    mpv.seek_relative(-10.0);
+                    self.flash("−10s");
+                    self.last_mouse_move = Instant::now();
+                }
             }
             if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::L) {
-                mpv.seek_relative(10.0);
-                self.flash("+10s");
-                self.last_mouse_move = Instant::now();
+                if self.snap.duration > 0.0
+                    && (self.snap.duration - self.snap.position) <= 1.5
+                    && self.has_media_queue()
+                {
+                    want_queue_delta = 1;
+                } else {
+                    mpv.seek_relative(10.0);
+                    self.flash("+10s");
+                    self.last_mouse_move = Instant::now();
+                }
             }
             if i.key_pressed(Key::ArrowUp) {
                 let v = (self.snap.volume + 5.0).min(300.0);
@@ -2046,6 +3969,8 @@ impl StreamdApp {
             }
             if i.modifiers.shift && i.key_pressed(Key::P) {
                 want_queue_delta = -1;
+            } else if !i.modifiers.shift && i.key_pressed(Key::P) {
+                want_mini_toggle = true;
             }
             if i.key_pressed(Key::C) {
                 if self.snap.active_sid > 0 {
@@ -2057,7 +3982,9 @@ impl StreamdApp {
                 }
             }
             if i.key_pressed(Key::Escape) {
-                if self.studio_tab.is_some() {
+                if self.mini_player {
+                    want_mini_toggle = true;
+                } else if self.studio_tab.is_some() {
                     self.studio_tab = None;
                 } else if self.opts_open {
                     self.opts_open = false;
@@ -2087,12 +4014,393 @@ impl StreamdApp {
             }
         });
 
-        // Executed OUTSIDE ctx.input() so macOS fullscreen never deadlocks!
+        // Executed OUTSIDE ctx.input() so macOS fullscreen/window commands never deadlock!
+        if want_mini_toggle {
+            self.set_mini_player(!self.mini_player, ctx);
+        }
         if let Some(fs) = want_fs_cmd {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fs));
         }
         if want_queue_delta != 0 {
-            self.play_queue_offset(want_queue_delta);
+            self.step_media_queue(want_queue_delta, false, ctx);
+        }
+    }
+
+    /// Renders the real Cover Flow stage into `ui` (used both as the Home screen AND live behind
+    /// Video/Photo open/close morphs so reflections, blur, and labels NEVER pop or reload!).
+    fn paint_home_stage(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, interactive: bool) {
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let in_search = self.search_open && !self.search_query.trim().is_empty();
+        let in_folder = if in_search { None } else { self.active_folder };
+
+        let items_slice: Vec<LibraryItem> = if in_search {
+            let q = self.search_query.trim().to_ascii_lowercase();
+            let mut res = Vec::new();
+            for it in &self.library {
+                if it.kind != MediaKind::Folder && it.name.to_ascii_lowercase().contains(&q) {
+                    res.push(it.clone());
+                }
+                for ch in &it.children {
+                    if ch.name.to_ascii_lowercase().contains(&q) {
+                        res.push(ch.clone());
+                    }
+                }
+            }
+            res
+        } else if let Some(fi) = in_folder {
+            self.library
+                .get(fi)
+                .map(|f| f.children.clone())
+                .unwrap_or_default()
+        } else {
+            self.library.clone()
+        };
+
+        let total_cards = if in_search || in_folder.is_some() {
+            items_slice.len()
+        } else {
+            1 + items_slice.len()
+        };
+
+        let (c_target, c_pos) = if in_search {
+            (
+                &mut self.search_carousel_target,
+                &mut self.search_carousel_pos,
+            )
+        } else if in_folder.is_some() {
+            (
+                &mut self.folder_carousel_target,
+                &mut self.folder_carousel_pos,
+            )
+        } else {
+            (&mut self.carousel_target, &mut self.carousel_pos)
+        };
+        if total_cards > 0 && *c_target >= total_cards {
+            *c_target = total_cards - 1;
+        }
+        let cur_target = *c_target;
+        let cur_pos = *c_pos;
+        let center_item_idx = if in_search || in_folder.is_some() {
+            cur_target
+        } else {
+            cur_target.saturating_sub(1)
+        };
+        self.hydrate_visible_thumbs(&items_slice, center_item_idx, ctx);
+
+        const BG: Color32 = Color32::from_rgb(14, 14, 15);
+        const CARD_DARK: Color32 = Color32::from_rgb(37, 37, 40);
+        const CARD_PAPER: Color32 = Color32::from_rgb(232, 232, 227);
+        const TEXT_MAIN: Color32 = Color32::from_rgb(232, 232, 227);
+
+        let rect = ui.max_rect();
+        let cx = rect.center().x;
+        let cy = rect.center().y - 34.0;
+        let scale = (rect.width() / 960.0).clamp(0.85, 1.35);
+
+        let card_geom = |d: f32| -> (Rect, f32) {
+            let ad = d.abs();
+            let w = if ad <= 1.0 {
+                400.0 + (288.0 - 400.0) * ad
+            } else {
+                (288.0 + (220.0 - 288.0) * (ad - 1.0).min(1.0)).max(180.0)
+            } * scale;
+            let h = w * 9.0 / 16.0;
+            let sign = if d >= 0.0 { 1.0 } else { -1.0 };
+            let x_off = if ad <= 1.0 {
+                sign * ad * 340.0 * scale
+            } else {
+                sign * (340.0 + (ad - 1.0) * 215.0) * scale
+            };
+            let dim = if ad <= 1.0 {
+                ad * 0.45
+            } else {
+                (0.45 + (ad - 1.0) * 0.25).min(0.78)
+            };
+            let r = Rect::from_center_size(Pos2::new(cx + x_off, cy), Vec2::new(w, h));
+            (r, dim)
+        };
+
+        let mut order: Vec<usize> = (0..total_cards).collect();
+        order.sort_by(|&a, &b| {
+            let da = (a as f32 - cur_pos).abs();
+            let db = (b as f32 - cur_pos).abs();
+            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let is_input_card = |idx: usize| !in_search && in_folder.is_none() && idx == 0;
+        let item_for = |idx: usize| -> Option<&LibraryItem> {
+            if in_search || in_folder.is_some() {
+                items_slice.get(idx)
+            } else if idx > 0 {
+                items_slice.get(idx - 1)
+            } else {
+                None
+            }
+        };
+
+        let _ = (dt, interactive);
+        // Paint all cards + clean blurred glass floor reflections (including center card's reflection
+        // so the smooth #000 veil fades it gradually on open AND close with ZERO sudden pop!)
+        for &idx in &order {
+            let skip_body = !interactive && idx == cur_target;
+            let d = idx as f32 - cur_pos;
+            if d.abs() > 2.6 {
+                continue;
+            }
+            let (cr, dim) = card_geom(d);
+            let is_center = idx == cur_target && d.abs() < 0.15;
+            let ref_h = (cr.height() * 0.42).min(96.0 * scale);
+
+            if is_input_card(idx) {
+                let pad_x = cr.width() * 0.07;
+                let bar_h = (46.0 * (cr.width() / (400.0 * scale))).clamp(28.0, 50.0);
+                if self.show_reflections {
+                    let rr = Rect::from_min_size(
+                        Pos2::new(cr.left(), cr.bottom() + 2.0),
+                        Vec2::new(cr.width(), ref_h),
+                    );
+                    let top_a = ((1.0 - dim) * 95.0) as u8;
+                    ui.painter().rect_filled(
+                        rr,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(
+                            CARD_PAPER.r(),
+                            CARD_PAPER.g(),
+                            CARD_PAPER.b(),
+                            top_a,
+                        ),
+                    );
+                    let r_bar = Rect::from_min_size(
+                        Pos2::new(
+                            rr.left() + pad_x,
+                            rr.top() + (cr.height() * 0.5 - bar_h * 0.5).min(ref_h * 0.45),
+                        ),
+                        Vec2::new(rr.width() - pad_x * 2.0, bar_h.min(ref_h * 0.45)),
+                    );
+                    ui.painter().rect_filled(
+                        r_bar,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, top_a),
+                    );
+                    paint_frosted(
+                        ui.painter(),
+                        &self.blur,
+                        rr,
+                        [0.055, 0.055, 0.059, 0.35],
+                        1.0,
+                        false,
+                    );
+                    paint_fade_v(
+                        ui.painter(),
+                        rr,
+                        Color32::from_rgba_unmultiplied(14, 14, 15, 110),
+                        BG,
+                    );
+                }
+
+                if !skip_body {
+                    ui.painter().rect_filled(cr, CornerRadius::ZERO, CARD_PAPER);
+                    let bar_r = Rect::from_min_size(
+                        Pos2::new(cr.left() + pad_x, cr.center().y - bar_h * 0.5),
+                        Vec2::new(cr.width() - pad_x * 2.0, bar_h),
+                    );
+                    ui.painter()
+                        .rect_filled(bar_r, CornerRadius::ZERO, Color32::WHITE);
+                    let act_r = Rect::from_min_size(
+                        Pos2::new(bar_r.right() - bar_h, bar_r.top()),
+                        Vec2::new(bar_h, bar_h),
+                    );
+                    ui.painter().rect_filled(act_r, CornerRadius::ZERO, BG);
+                    if !self.url.trim().is_empty() {
+                        draw_play(ui.painter(), act_r, TEXT_MAIN);
+                    } else {
+                        let pc = act_r.center();
+                        let arm = bar_h * 0.17;
+                        let pst = Stroke::new(2.0_f32, TEXT_MAIN);
+                        ui.painter().line_segment(
+                            [Pos2::new(pc.x, pc.y - arm), Pos2::new(pc.x, pc.y + arm)],
+                            pst,
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(pc.x - arm, pc.y), Pos2::new(pc.x + arm, pc.y)],
+                            pst,
+                        );
+                    }
+                    let input_r = Rect::from_min_max(
+                        bar_r.min,
+                        Pos2::new(act_r.left() - 4.0, bar_r.bottom()),
+                    );
+                    let (bar_txt, bar_col) = if !self.url.is_empty() {
+                        (self.url.as_str(), Color32::from_rgb(20, 20, 22))
+                    } else {
+                        ("Paste a link or open a file", Color32::from_rgb(85, 85, 79))
+                    };
+                    let bar_fs = (13.0 * (cr.width() / (400.0 * scale))).max(10.0);
+                    ui.painter().with_clip_rect(input_r).text(
+                        Pos2::new(bar_r.left() + 12.0, bar_r.center().y),
+                        Align2::LEFT_CENTER,
+                        bar_txt,
+                        FontId::proportional(bar_fs),
+                        bar_col,
+                    );
+                    ui.painter().text(
+                        Pos2::new(bar_r.left(), bar_r.bottom() + 14.0),
+                        Align2::LEFT_CENTER,
+                        if self.show_hdrs {
+                            "Hide options"
+                        } else {
+                            "More options"
+                        },
+                        FontId::proportional((12.0 * (cr.width() / (400.0 * scale))).max(9.5)),
+                        Color32::from_rgb(55, 55, 52),
+                    );
+                    if dim > 0.01 {
+                        ui.painter().rect_filled(
+                            cr,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(14, 14, 15, (dim * 255.0) as u8),
+                        );
+                    }
+                }
+            } else if let Some(item) = item_for(idx) {
+                let chosen_thumb = if is_center {
+                    item.resume_thumb.as_ref().or(item.poster_thumb.as_ref())
+                } else {
+                    item.poster_thumb.as_ref().or(item.resume_thumb.as_ref())
+                };
+                let draw_cr = if let Some(tex) = chosen_thumb {
+                    fit_aspect_rect(cr, tex.aspect_ratio())
+                } else {
+                    cr
+                };
+
+                // Always draw the floor reflection (when enabled!) so the smooth #000 veil
+                // fades it in/out gradually with ZERO sudden pop!
+                let rr = Rect::from_min_size(
+                    Pos2::new(draw_cr.left(), draw_cr.bottom() + 2.0),
+                    Vec2::new(draw_cr.width(), ref_h),
+                );
+                if self.show_reflections {
+                    if let Some(tex) = chosen_thumb {
+                        let tint_a = ((1.0 - dim) * 115.0) as u8;
+                        ui.painter().image(
+                            tex.id(),
+                            rr,
+                            Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.58)),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, tint_a),
+                        );
+                        paint_frosted(
+                            ui.painter(),
+                            &self.blur,
+                            rr,
+                            [0.055, 0.055, 0.059, 0.36],
+                            1.0,
+                            false,
+                        );
+                        paint_fade_v(
+                            ui.painter(),
+                            rr,
+                            Color32::from_rgba_unmultiplied(14, 14, 15, 110),
+                            BG,
+                        );
+                    }
+                }
+
+                if !skip_body {
+                    if let Some(tex) = chosen_thumb {
+                        ui.painter().image(
+                            tex.id(),
+                            draw_cr,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        paint_fade_v(
+                            ui.painter(),
+                            Rect::from_min_size(
+                                Pos2::new(
+                                    draw_cr.left(),
+                                    draw_cr.bottom() - draw_cr.height() * 0.42,
+                                ),
+                                Vec2::new(draw_cr.width(), draw_cr.height() * 0.42),
+                            ),
+                            Color32::TRANSPARENT,
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 210),
+                        );
+                    } else {
+                        ui.painter()
+                            .rect_filled(draw_cr, CornerRadius::ZERO, CARD_DARK);
+                    }
+
+                    let fs = (13.5 * (draw_cr.width() / (400.0 * scale))).clamp(10.5, 14.5);
+                    let status_str = match item.kind {
+                        MediaKind::Folder => format!("{} items", item.children.len()),
+                        MediaKind::Photo => "PHOTO".into(),
+                        MediaKind::Audio => {
+                            if item.duration > 0.0 {
+                                format!(
+                                    "{} / {}",
+                                    fmt_time_precise(item.position, item.duration),
+                                    fmt_time_precise(item.duration, item.duration)
+                                )
+                            } else {
+                                "AUDIO".into()
+                            }
+                        }
+                        MediaKind::Video => {
+                            if item.duration > 0.0 {
+                                format!(
+                                    "{} / {}",
+                                    fmt_time_precise(item.position, item.duration),
+                                    fmt_time_precise(item.duration, item.duration)
+                                )
+                            } else {
+                                "VIDEO".into()
+                            }
+                        }
+                    };
+                    let short_name: String = item.name.chars().take(28).collect();
+                    ui.painter().text(
+                        Pos2::new(draw_cr.left() + 12.0, draw_cr.bottom() - 16.0),
+                        Align2::LEFT_CENTER,
+                        short_name,
+                        FontId::proportional(fs),
+                        TEXT_MAIN,
+                    );
+                    ui.painter().text(
+                        Pos2::new(draw_cr.right() - 12.0, draw_cr.bottom() - 16.0),
+                        Align2::RIGHT_CENTER,
+                        status_str,
+                        FontId::proportional(fs - 1.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+                    );
+                    if item.kind == MediaKind::Video {
+                        let pg_r = Rect::from_min_size(
+                            Pos2::new(draw_cr.left(), draw_cr.bottom() - 2.5),
+                            Vec2::new(draw_cr.width(), 2.5),
+                        );
+                        ui.painter().rect_filled(
+                            pg_r,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                        );
+                        if item.duration > 0.0 {
+                            let pct = (item.position / item.duration).clamp(0.0, 1.0) as f32;
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(pg_r.min, Vec2::new(pg_r.width() * pct, 2.5)),
+                                CornerRadius::ZERO,
+                                Color32::WHITE,
+                            );
+                        }
+                    }
+                    if dim > 0.01 {
+                        ui.painter().rect_filled(
+                            draw_cr,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(14, 14, 15, (dim * 255.0) as u8),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2101,48 +4409,107 @@ impl StreamdApp {
             return;
         };
 
-        // Keyboard shortcuts for photo viewer & slideshow
+        // 520ms cubic ease-in-out Card <-> Fullscreen morph (matches Video player!)
+        let morph_p = (pv.morph_start.elapsed().as_secs_f32() / 0.52).clamp(0.0, 1.0);
+        let exp = if pv.closing {
+            1.0 - ease_in_out_cubic(morph_p)
+        } else {
+            ease_in_out_cubic(morph_p)
+        };
+        if morph_p < 1.0 {
+            ctx.request_repaint();
+        }
+        if pv.closing && morph_p >= 1.0 {
+            self.photo_viewer = None;
+            self.home_entered_at = Instant::now();
+            self.draw_home(ctx);
+            return;
+        }
+
         let mut step_delta: isize = 0;
-        let mut close_viewer = false;
+        let mut begin_close = false;
         let mut want_fs_cmd: Option<bool> = None;
 
-        ctx.input(|i| {
-            if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::L) {
-                step_delta = 1;
-            }
-            if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::J) {
-                step_delta = -1;
-            }
-            if i.key_pressed(Key::Space) {
-                pv.slideshow = !pv.slideshow;
-                pv.slide_started = Instant::now();
-            }
-            if i.key_pressed(Key::Escape) {
-                if self.is_fullscreen {
-                    self.is_fullscreen = false;
-                    want_fs_cmd = Some(false);
-                } else {
-                    close_viewer = true;
+        if !pv.closing {
+            ctx.input(|i| {
+                if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::L) {
+                    step_delta = 1;
                 }
-            }
-            if i.key_pressed(Key::F) {
-                self.is_fullscreen = !self.is_fullscreen;
-                want_fs_cmd = Some(self.is_fullscreen);
-            }
-            if i.key_pressed(Key::R) {
-                pv.rotate_deg = (pv.rotate_deg + 90) % 360;
-            }
-            if i.raw_scroll_delta.y.abs() > 1.0 {
-                pv.zoom = (pv.zoom + i.raw_scroll_delta.y * 0.004).clamp(1.0, 3.5);
-            }
-        });
+                if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::J) {
+                    step_delta = -1;
+                }
+                if i.key_pressed(Key::Space) {
+                    pv.slideshow = !pv.slideshow;
+                    pv.slide_started = Instant::now();
+                }
+                if i.key_pressed(Key::Escape) {
+                    if self.is_fullscreen {
+                        self.is_fullscreen = false;
+                        want_fs_cmd = Some(false);
+                    } else {
+                        begin_close = true;
+                    }
+                }
+                if i.key_pressed(Key::F) {
+                    self.is_fullscreen = !self.is_fullscreen;
+                    want_fs_cmd = Some(self.is_fullscreen);
+                }
+                if i.key_pressed(Key::R) {
+                    pv.rotate_deg = (pv.rotate_deg + 90) % 360;
+                }
+                if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                    pv.zoom = (pv.zoom * 1.25).clamp(1.0, 4.0);
+                }
+                if i.key_pressed(Key::Minus) {
+                    pv.zoom = (pv.zoom / 1.25).clamp(1.0, 4.0);
+                    if pv.zoom <= 1.01 {
+                        pv.pan = Vec2::ZERO;
+                    }
+                }
+                // Two-finger pinch zooms; two-finger horizontal swipe at 1x steps Next/Prev!
+                let zd = i.zoom_delta();
+                if (zd - 1.0).abs() > 0.002 {
+                    pv.zoom = (pv.zoom * zd).clamp(1.0, 4.0);
+                    if pv.zoom <= 1.01 {
+                        pv.pan = Vec2::ZERO;
+                    }
+                } else {
+                    let sx = i.raw_scroll_delta.x;
+                    let sy = if i.smooth_scroll_delta.y.abs() > 0.1 {
+                        i.smooth_scroll_delta.y
+                    } else {
+                        i.raw_scroll_delta.y
+                    };
+                    if pv.zoom <= 1.02 && sx.abs() > sy.abs() && sx.abs() > 0.5 {
+                        self.scroll_accum += sx;
+                        if self.last_scroll_step.elapsed() >= Duration::from_millis(260) {
+                            if self.scroll_accum < -38.0 {
+                                step_delta = 1;
+                                self.scroll_accum = 0.0;
+                                self.last_scroll_step = Instant::now();
+                            } else if self.scroll_accum > 38.0 {
+                                step_delta = -1;
+                                self.scroll_accum = 0.0;
+                                self.last_scroll_step = Instant::now();
+                            }
+                        }
+                    } else if sy.abs() > 0.5 && sy.abs() >= sx.abs() {
+                        pv.zoom = (pv.zoom + sy * 0.0045).clamp(1.0, 4.0);
+                        if pv.zoom <= 1.01 {
+                            pv.pan = Vec2::ZERO;
+                        }
+                    } else {
+                        self.scroll_accum *= 0.8;
+                    }
+                }
+            });
+        }
 
         if let Some(fs) = want_fs_cmd {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fs));
         }
 
-        // Auto-advance slideshow timer
-        let slide_progress = if pv.slideshow {
+        let slide_progress = if pv.slideshow && !pv.closing {
             let el = pv.slide_started.elapsed().as_secs_f32();
             if el >= pv.interval_secs {
                 step_delta = 1;
@@ -2157,19 +4524,83 @@ impl StreamdApp {
 
         let title = pv.title.clone();
         let tex_opt = pv.tex.clone();
+        let prev_tex_opt = pv.prev_tex.clone();
+        let cf_p = smoothstep((pv.crossfade_start.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0));
+        if prev_tex_opt.is_some() && cf_p < 1.0 {
+            ctx.request_repaint();
+        }
         let zoom = pv.zoom;
+        let pan = pv.pan;
         let rot = pv.rotate_deg;
         let slideshow = pv.slideshow;
         let interval = pv.interval_secs;
+        let is_closing = pv.closing;
         let mut toggle_slide = false;
         let mut next_interval: Option<f32> = None;
         let mut do_rotate = false;
         let mut toggle_zoom = false;
+        let mut zoom_delta_btn: f32 = 0.0;
+        let mut pan_delta = Vec2::ZERO;
 
+        // Auto-hide Photo Viewer top/bottom chrome after 2.2s of mouse inactivity!
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let ppos = ctx.input(|i| i.pointer.hover_pos());
+        if ppos != self.last_mouse_pos {
+            self.last_mouse_pos = ppos;
+            if ppos.is_some() {
+                self.last_mouse_move = Instant::now();
+            }
+        }
+        let want_p_chrome = self.last_mouse_move.elapsed() < Duration::from_millis(2200);
+        let p_chrome_target = if want_p_chrome { 1.0 } else { 0.0 };
+        self.chrome_t += (p_chrome_target - self.chrome_t) * (dt * 10.0).min(1.0);
+        if (self.chrome_t - p_chrome_target).abs() > 0.005 {
+            ctx.request_repaint();
+        }
+        let pce = smoothstep(self.chrome_t);
+
+        let bg_v = (14.0 * (1.0 - exp)) as u8;
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(bg_v, bg_v, bg_v)))
             .show(ctx, |ui| {
                 let full_rect = ui.max_rect();
+
+                // Keep the REAL Cover Flow stage rendered behind the morphing photo with a smooth veil!
+                if exp < 0.99 {
+                    self.paint_home_stage(ctx, ui, false);
+                    ui.painter().rect_filled(
+                        full_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, (exp * 255.0) as u8),
+                    );
+                }
+
+                let scale = (full_rect.width() / 960.0).clamp(0.85, 1.35);
+                let card_w = 400.0 * scale;
+                let card_h = card_w * 9.0 / 16.0;
+                let card_box = Rect::from_center_size(
+                    Pos2::new(full_rect.center().x, full_rect.center().y - 34.0),
+                    Vec2::new(card_w, card_h),
+                );
+
+                // Smooth crossfade from previous photo on Next/Prev & Slideshow (zero re-morph!)
+                if let Some(ptex) = &prev_tex_opt {
+                    if cf_p < 0.99 && !is_closing && exp >= 0.99 {
+                        let base = fit_aspect_rect(full_rect, ptex.aspect_ratio());
+                        paint_rotated_image(
+                            ui.painter(),
+                            base,
+                            ptex.id(),
+                            0,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                ((1.0 - cf_p) * 255.0) as u8,
+                            ),
+                        );
+                    }
+                }
 
                 if let Some(tex) = &tex_opt {
                     let raw_aspect = tex.aspect_ratio();
@@ -2178,29 +4609,97 @@ impl StreamdApp {
                     } else {
                         raw_aspect
                     };
-                    let base = fit_aspect_rect(full_rect, disp_aspect);
-                    let img_r = Rect::from_center_size(base.center(), base.size() * zoom);
-                    paint_rotated_image(ui.painter(), img_r, tex.id(), rot, Color32::WHITE);
+                    let start_r = fit_aspect_rect(card_box, disp_aspect);
+                    let end_base = fit_aspect_rect(full_rect, disp_aspect);
+                    let end_r =
+                        Rect::from_center_size(end_base.center() + pan, end_base.size() * zoom);
+                    let img_r = Rect::from_min_max(
+                        Pos2::new(
+                            start_r.left() + (end_r.left() - start_r.left()) * exp,
+                            start_r.top() + (end_r.top() - start_r.top()) * exp,
+                        ),
+                        Pos2::new(
+                            start_r.right() + (end_r.right() - start_r.right()) * exp,
+                            start_r.bottom() + (end_r.bottom() - start_r.bottom()) * exp,
+                        ),
+                    );
+                    let img_a = if prev_tex_opt.is_some() && !is_closing {
+                        (cf_p * 255.0) as u8
+                    } else {
+                        255
+                    };
+                    paint_rotated_image(
+                        ui.painter(),
+                        img_r,
+                        tex.id(),
+                        rot,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                    );
+                    // Smoothly fade the card's bottom gradient & title out on open and back in on close!
+                    let card_chrome_a = (1.0 - exp).powi(2).clamp(0.0, 1.0);
+                    if card_chrome_a > 0.02 {
+                        paint_fade_v(
+                            ui.painter(),
+                            Rect::from_min_size(
+                                Pos2::new(img_r.left(), img_r.bottom() - img_r.height() * 0.42),
+                                Vec2::new(img_r.width(), img_r.height() * 0.42),
+                            ),
+                            Color32::TRANSPARENT,
+                            Color32::from_rgba_unmultiplied(0, 0, 0, (215.0 * card_chrome_a) as u8),
+                        );
+                        let ca = (255.0 * card_chrome_a) as u8;
+                        let fs = (13.5 * (img_r.width() / (400.0 * scale))).clamp(10.5, 14.5);
+                        let short_name: String = title.chars().take(28).collect();
+                        ui.painter().text(
+                            Pos2::new(img_r.left() + 12.0, img_r.bottom() - 16.0),
+                            Align2::LEFT_CENTER,
+                            short_name,
+                            FontId::proportional(fs),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, ca),
+                        );
+                        ui.painter().text(
+                            Pos2::new(img_r.right() - 12.0, img_r.bottom() - 16.0),
+                            Align2::RIGHT_CENTER,
+                            "PHOTO",
+                            FontId::proportional(fs - 1.0),
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (215.0 * card_chrome_a) as u8,
+                            ),
+                        );
+                    }
                 }
 
-                // Double-click toggles 1x <-> 2x zoom
+                // Hide chrome during open/close morph so nothing flashes!
+                if is_closing || exp < 0.92 {
+                    return;
+                }
+
                 let bg = ui.interact(
                     Rect::from_min_max(
                         Pos2::new(full_rect.left(), full_rect.top() + 56.0),
                         Pos2::new(full_rect.right(), full_rect.bottom() - 68.0),
                     ),
                     egui::Id::new("photo_bg"),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
                 if bg.double_clicked() {
                     toggle_zoom = true;
                 }
+                if bg.dragged() && zoom > 1.01 {
+                    pan_delta = bg.drag_delta();
+                }
 
-                // Top fade + Back + Title
+                if pce <= 0.02 {
+                    return;
+                }
+
                 paint_fade_v(
                     ui.painter(),
                     Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 72.0)),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * pce) as u8),
                     Color32::TRANSPARENT,
                 );
                 let top_bar = Rect::from_min_size(
@@ -2208,16 +4707,16 @@ impl StreamdApp {
                     Vec2::new(full_rect.width() - 40.0, 32.0),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(top_bar), |ui| {
+                    ui.set_opacity(pce);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                         if icon_btn(ui, Vec2::new(28.0, 28.0), draw_back).clicked() {
-                            close_viewer = true;
+                            begin_close = true;
                         }
                         ui.label(egui::RichText::new(&title).size(14.5));
                     });
                 });
 
-                // Bottom fade + Slideshow / Prev / Next / Interval / Zoom / Fullscreen
                 paint_fade_v(
                     ui.painter(),
                     Rect::from_min_size(
@@ -2225,10 +4724,9 @@ impl StreamdApp {
                         Vec2::new(full_rect.width(), 88.0),
                     ),
                     Color32::TRANSPARENT,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 195),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (195.0 * pce) as u8),
                 );
 
-                // Hairline slideshow countdown bar
                 if slideshow {
                     let rail = Rect::from_min_size(
                         Pos2::new(full_rect.left() + 22.0, full_rect.bottom() - 50.0),
@@ -2254,6 +4752,7 @@ impl StreamdApp {
                     Vec2::new(full_rect.width() - 44.0, 28.0),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl), |ui| {
+                    ui.set_opacity(pce);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
                         if icon_btn(ui, Vec2::new(26.0, 28.0), draw_prev).clicked() {
@@ -2338,14 +4837,50 @@ impl StreamdApp {
                             {
                                 do_rotate = true;
                             }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("+")
+                                            .size(14.0)
+                                            .color(Color32::from_gray(195)),
+                                    )
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .clicked()
+                            {
+                                zoom_delta_btn = 0.3;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{}%", (zoom * 100.0).round() as i32))
+                                    .size(12.0)
+                                    .color(Color32::from_gray(155)),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("−")
+                                            .size(14.0)
+                                            .color(Color32::from_gray(195)),
+                                    )
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .clicked()
+                            {
+                                zoom_delta_btn = -0.3;
+                            }
                         });
                     });
                 });
             });
 
-        if close_viewer {
-            self.photo_viewer = None;
-            self.home_entered_at = Instant::now();
+        if begin_close {
+            if let Some(pv) = self.photo_viewer.as_mut() {
+                pv.closing = true;
+                pv.morph_start = Instant::now();
+                pv.zoom = 1.0;
+                pv.pan = Vec2::ZERO;
+                ctx.request_repaint();
+            }
             return;
         }
         if let Some(pv) = self.photo_viewer.as_mut() {
@@ -2358,7 +4893,21 @@ impl StreamdApp {
                 pv.slide_started = Instant::now();
             }
             if toggle_zoom {
-                pv.zoom = if pv.zoom > 1.2 { 1.0 } else { 2.0 };
+                if pv.zoom > 1.2 {
+                    pv.zoom = 1.0;
+                    pv.pan = Vec2::ZERO;
+                } else {
+                    pv.zoom = 2.2;
+                }
+            }
+            if zoom_delta_btn != 0.0 {
+                pv.zoom = (pv.zoom + zoom_delta_btn).clamp(1.0, 4.0);
+                if pv.zoom <= 1.01 {
+                    pv.pan = Vec2::ZERO;
+                }
+            }
+            if pan_delta != Vec2::ZERO {
+                pv.pan += pan_delta;
             }
             if do_rotate {
                 pv.rotate_deg = (pv.rotate_deg + 90) % 360;
@@ -2372,14 +4921,42 @@ impl StreamdApp {
 
     fn draw_home(&mut self, ctx: &egui::Context) {
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
-        let in_folder = self.active_folder;
-        let total_cards = if let Some(fi) = in_folder {
+        let in_search = self.search_open && !self.search_query.trim().is_empty();
+        let in_folder = if in_search { None } else { self.active_folder };
+
+        // Build global search matches across root library AND every folder when searching
+        let search_matches: Vec<LibraryItem> = if in_search {
+            let q = self.search_query.trim().to_ascii_lowercase();
+            let mut res = Vec::new();
+            for it in &self.library {
+                if it.kind != MediaKind::Folder && it.name.to_ascii_lowercase().contains(&q) {
+                    res.push(it.clone());
+                }
+                for ch in &it.children {
+                    if ch.name.to_ascii_lowercase().contains(&q) {
+                        res.push(ch.clone());
+                    }
+                }
+            }
+            res
+        } else {
+            Vec::new()
+        };
+
+        let total_cards = if in_search {
+            search_matches.len()
+        } else if let Some(fi) = in_folder {
             self.library.get(fi).map_or(0, |f| f.children.len())
         } else {
             1 + self.library.len()
         };
 
-        let (c_target, c_pos) = if in_folder.is_some() {
+        let (c_target, c_pos) = if in_search {
+            (
+                &mut self.search_carousel_target,
+                &mut self.search_carousel_pos,
+            )
+        } else if in_folder.is_some() {
             (
                 &mut self.folder_carousel_target,
                 &mut self.folder_carousel_pos,
@@ -2391,98 +4968,103 @@ impl StreamdApp {
             *c_target = total_cards - 1;
         }
 
-        // Debounced Cover-Flow navigation (horizontal swipe = left/right, vertical swipe up = iOS dismiss!)
+        // Allow scroll-wheel Cover Flow navigation EVEN when typing in the search bar!
         let mut exit_folder = false;
-        let mut dismiss_current = false;
-        let can_dismiss = in_folder.is_some() || *c_target > 0;
-        if !ctx.wants_keyboard_input() && total_cards > 0 {
+        let mut remove_idx: Option<usize> = None;
+        let can_dismiss = !in_search && (in_folder.is_some() || *c_target > 0);
+        let typing = ctx.wants_keyboard_input();
+        if total_cards > 0 {
             ctx.input(|i| {
-                if in_folder.is_some() && i.key_pressed(Key::Escape) {
-                    exit_folder = true;
+                if i.key_pressed(Key::Escape) {
+                    if self.ai_modal_open {
+                        self.ai_modal_open = false;
+                        self.ai.delete_all_armed = false;
+                    } else if self.opening {
+                        self.opening = false;
+                        self.open_rx = None;
+                    } else if self.clear_confirm_since.is_some() {
+                        self.clear_confirm_since = None;
+                        self.clear_confirm_clicks = 0;
+                    } else if self.settings_open {
+                        self.settings_open = false;
+                    } else if self.search_open {
+                        self.search_open = false;
+                        self.search_query.clear();
+                        self.folder_entered_at = Instant::now();
+                    } else if self.card_menu_idx.is_some() {
+                        self.card_menu_idx = None;
+                    } else if in_folder.is_some() {
+                        exit_folder = true;
+                    }
                 }
-                if can_dismiss && (i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete)) {
-                    dismiss_current = true;
+                if !typing
+                    && can_dismiss
+                    && self.card_menu_idx.is_none()
+                    && (i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete))
+                {
+                    remove_idx = Some(*c_target);
                 }
                 if total_cards > 1 {
-                    if i.key_pressed(Key::ArrowRight) && *c_target + 1 < total_cards {
+                    if !typing && i.key_pressed(Key::ArrowRight) && *c_target + 1 < total_cards {
                         *c_target += 1;
+                        self.card_menu_idx = None;
                     }
-                    if i.key_pressed(Key::ArrowLeft) && *c_target > 0 {
+                    if !typing && i.key_pressed(Key::ArrowLeft) && *c_target > 0 {
                         *c_target -= 1;
+                        self.card_menu_idx = None;
                     }
-                }
-                let dx = i.raw_scroll_delta.x;
-                let dy = i.raw_scroll_delta.y;
-                if dx.abs() > dy.abs() && dx.abs() > 0.5 && total_cards > 1 {
-                    self.scroll_accum += dx;
-                    if self.last_scroll_step.elapsed() >= Duration::from_millis(260) {
-                        if self.scroll_accum < -38.0 && *c_target + 1 < total_cards {
-                            *c_target += 1;
-                            self.scroll_accum = 0.0;
-                            self.last_scroll_step = Instant::now();
-                        } else if self.scroll_accum > 38.0 && *c_target > 0 {
-                            *c_target -= 1;
-                            self.scroll_accum = 0.0;
-                            self.last_scroll_step = Instant::now();
+                    let scroll = if i.raw_scroll_delta.x.abs() > i.raw_scroll_delta.y.abs() {
+                        i.raw_scroll_delta.x
+                    } else {
+                        i.raw_scroll_delta.y
+                    };
+                    if scroll.abs() > 0.5 {
+                        self.scroll_accum += scroll;
+                        if self.last_scroll_step.elapsed() >= Duration::from_millis(260) {
+                            if self.scroll_accum < -38.0 && *c_target + 1 < total_cards {
+                                *c_target += 1;
+                                self.card_menu_idx = None;
+                                self.scroll_accum = 0.0;
+                                self.last_scroll_step = Instant::now();
+                            } else if self.scroll_accum > 38.0 && *c_target > 0 {
+                                *c_target -= 1;
+                                self.card_menu_idx = None;
+                                self.scroll_accum = 0.0;
+                                self.last_scroll_step = Instant::now();
+                            }
                         }
-                    }
-                } else if can_dismiss && dy.abs() > dx.abs() && dy > 1.5 {
-                    // Two-finger swipe UP lifts the centered card out of Cover Flow!
-                    self.dismiss_y = (self.dismiss_y - dy * 1.15).max(-180.0);
-                    if self.dismiss_y <= -95.0 {
-                        dismiss_current = true;
-                        self.dismiss_y = 0.0;
-                    }
-                } else {
-                    self.scroll_accum *= 0.8;
-                    self.dismiss_y *= 1.0 - (dt * 12.0).min(1.0);
-                    if self.dismiss_y.abs() < 0.5 {
-                        self.dismiss_y = 0.0;
+                    } else {
+                        self.scroll_accum *= 0.8;
                     }
                 }
             });
         }
         if exit_folder {
-            self.active_folder = None;
-            self.dismiss_y = 0.0;
-            return;
-        }
-        if dismiss_current {
-            let mut removed_src: Option<String> = None;
             if let Some(fi) = in_folder {
-                let mut now_empty = false;
-                let mut new_len = 0;
-                if let Some(folder) = self.library.get_mut(fi) {
-                    if self.folder_carousel_target < folder.children.len() {
-                        removed_src =
-                            Some(folder.children.remove(self.folder_carousel_target).source);
-                        now_empty = folder.children.is_empty();
-                        new_len = folder.children.len();
+                if let Some(f) = self.library.get_mut(fi) {
+                    f.last_idx = self.folder_carousel_target;
+                    if let Some(cur_ch) = f.children.get(f.last_idx) {
+                        if let Some(t) = cur_ch
+                            .resume_thumb
+                            .clone()
+                            .or_else(|| cur_ch.poster_thumb.clone())
+                        {
+                            f.poster_thumb = Some(t);
+                        }
                     }
                 }
-                if now_empty {
-                    self.active_folder = None;
-                } else if new_len > 0 && self.folder_carousel_target >= new_len {
-                    self.folder_carousel_target = new_len - 1;
-                }
-            } else if self.carousel_target > 0 && self.carousel_target - 1 < self.library.len() {
-                removed_src = Some(self.library.remove(self.carousel_target - 1).source);
-                if self.carousel_target > self.library.len() {
-                    self.carousel_target = self.library.len();
-                }
             }
-            if let Some(src) = removed_src {
-                if self.session_source == src {
-                    self.destroy_active_session();
-                }
-            }
-            self.dismiss_y = 0.0;
-            ctx.request_repaint();
+            self.active_folder = None;
+            self.folder_entered_at = Instant::now();
+            self.card_menu_idx = None;
+            self.card_menu_visual_idx = None;
+            self.card_menu_t = 0.0;
+            self.save_library();
             return;
         }
 
         let target_f = *c_target as f32;
-        *c_pos += (target_f - *c_pos) * (dt * 12.0).min(1.0);
+        *c_pos += (target_f - *c_pos) * (dt * 6.0).min(1.0);
         let cur_target = *c_target;
         let cur_pos = *c_pos;
         let target_h = if self.show_hdrs && in_folder.is_none() && cur_target == 0 {
@@ -2492,12 +5074,94 @@ impl StreamdApp {
         };
         self.hdrs_anim += (target_h - self.hdrs_anim) * (dt * 14.0).min(1.0);
 
+        // Smoothly animate card context menu blur IN and OUT (never snaps on unblur!)
+        if let Some(mi) = self.card_menu_idx {
+            self.card_menu_visual_idx = Some(mi);
+        }
+        let menu_target = if self.card_menu_idx.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        if self.card_menu_t < menu_target {
+            self.card_menu_t = (self.card_menu_t + dt * 3.0).min(1.0);
+        } else if self.card_menu_t > menu_target {
+            self.card_menu_t = (self.card_menu_t - dt * 3.0).max(0.0);
+            if self.card_menu_t <= 0.005 {
+                self.card_menu_t = 0.0;
+                self.card_menu_visual_idx = None;
+            }
+        }
+        if let Some((r_idx, since)) = self.removing_card {
+            if since.elapsed().as_secs_f32() >= 0.30 {
+                self.removing_card = None;
+                remove_idx = Some(r_idx);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        // Smoothly fade bottom-right Home button, Search bar, and Settings panel
+        let show_home_btn =
+            self.active_folder.is_some() || self.search_open || self.carousel_target > 0;
+        let hb_target = if show_home_btn { 1.0 } else { 0.0 };
+        self.home_btn_t += (hb_target - self.home_btn_t) * (dt * 10.0).min(1.0);
+        let sb_target = if self.search_open { 1.0 } else { 0.0 };
+        self.search_t += (sb_target - self.search_t) * (dt * 10.0).min(1.0);
+        let st_target = if self.settings_open { 1.0 } else { 0.0 };
+        self.settings_t += (st_target - self.settings_t) * (dt * 11.0).min(1.0);
+
+        if let Some(t) = self.color_picker_target {
+            self.color_picker_visual = Some(t);
+        }
+        let pk_target = if self.color_picker_target.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        if pk_target > self.picker_t {
+            self.picker_t = (self.picker_t + dt / 0.24).min(1.0);
+        } else if pk_target < self.picker_t {
+            self.picker_t = (self.picker_t - dt / 0.22).max(0.0);
+            if self.picker_t <= 0.002 {
+                self.color_picker_visual = None;
+            }
+        }
+
+        let cc_target = if self.clear_confirm_since.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        if cc_target > self.clear_confirm_t {
+            self.clear_confirm_t = (self.clear_confirm_t + dt / 0.65).min(1.0);
+        } else if cc_target < self.clear_confirm_t {
+            self.clear_confirm_t = (self.clear_confirm_t - dt / 0.58).max(0.0);
+        }
+
+        let ai_target = if self.ai_modal_open { 1.0 } else { 0.0 };
+        if ai_target > self.ai_modal_t {
+            self.ai_modal_t = (self.ai_modal_t + dt / 0.65).min(1.0);
+        } else if ai_target < self.ai_modal_t {
+            self.ai_modal_t = (self.ai_modal_t - dt / 0.58).max(0.0);
+        }
+
         let home_el = self.home_entered_at.elapsed().as_secs_f32();
-        let center_refl_fade = smoothstep((home_el / 0.65).clamp(0.0, 1.0));
+        let fold_el = self.folder_entered_at.elapsed().as_secs_f32();
         let start_over_fade = smoothstep(((home_el - 0.22) / 0.45).clamp(0.0, 1.0));
+        let side_enter_fade = smoothstep(((fold_el - 0.16) / 0.36).clamp(0.0, 1.0));
         if (cur_pos - target_f).abs() > 0.002
             || (self.hdrs_anim - target_h).abs() > 0.002
+            || (self.card_menu_t - menu_target).abs() > 0.002
+            || (self.home_btn_t - hb_target).abs() > 0.005
+            || (self.search_t - sb_target).abs() > 0.005
+            || (self.settings_t - st_target).abs() > 0.005
+            || (self.picker_t - pk_target).abs() > 0.002
+            || (self.clear_confirm_t - cc_target).abs() > 0.002
+            || (self.ai_modal_t - ai_target).abs() > 0.002
+            || self.home_toast.is_some()
             || home_el < 0.72
+            || fold_el < 0.56
         {
             ctx.request_repaint();
         }
@@ -2505,16 +5169,24 @@ impl StreamdApp {
         const BG: Color32 = Color32::from_rgb(14, 14, 15);
         const CARD_DARK: Color32 = Color32::from_rgb(37, 37, 40);
         const CARD_PAPER: Color32 = Color32::from_rgb(232, 232, 227);
-        const ACCENT_BLUE: Color32 = Color32::from_rgb(77, 148, 255);
         const TEXT_MAIN: Color32 = Color32::from_rgb(232, 232, 227);
 
         let mut open_item: Option<(LibraryItem, bool, bool)> = None; // (item, start_over, start_slideshow)
         let mut enter_folder_idx: Option<usize> = None;
-        let mut pick_folder_clicked = false;
+        let mut pick_any_clicked = false;
         let mut new_target: Option<usize> = None;
+        let mut reveal_path_val: Option<String> = None;
+        let mut add_to_home_item: Option<LibraryItem> = None;
+        let mut start_remove_idx: Option<usize> = None;
+        let mut menu_card_rect: Option<Rect> = None;
+        let mut settings_panel_rect: Option<Rect> = None;
+        let mut settings_btn_rect: Option<Rect> = None;
+        let mut ai_modal_box_rect: Option<Rect> = None;
 
-        // Snapshot visible items for this isolated view (either folder children or root library)
-        let items_slice: Vec<LibraryItem> = if let Some(fi) = in_folder {
+        // Snapshot visible items & lazily hydrate thumbnails for ALL scrolled items (even in 700+ item folders!)
+        let items_slice: Vec<LibraryItem> = if in_search {
+            search_matches
+        } else if let Some(fi) = in_folder {
             self.library
                 .get(fi)
                 .map(|f| f.children.clone())
@@ -2522,14 +5194,81 @@ impl StreamdApp {
         } else {
             self.library.clone()
         };
+        let center_item_idx = if in_search || in_folder.is_some() {
+            cur_target
+        } else {
+            cur_target.saturating_sub(1)
+        };
+        self.hydrate_visible_thumbs(&items_slice, center_item_idx, ctx);
+        // Smooth per-card poster <-> resume thumbnail crossfade + blur transition!
+        let mut any_thumb_anim = false;
+        for (i, item) in items_slice.iter().enumerate() {
+            let card_idx = if in_search || in_folder.is_some() {
+                i
+            } else {
+                i + 1
+            };
+            let target_b = if card_idx == cur_target {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            let entry = self
+                .thumb_blend
+                .entry(item.source.clone())
+                .or_insert(target_b);
+            let has_distinct_pair = matches!(
+                (&item.poster_thumb, &item.resume_thumb),
+                (Some(p), Some(r)) if p.id() != r.id()
+            );
+            if (card_idx as f32 - cur_pos).abs() <= 2.6 && has_distinct_pair {
+                if target_b > *entry {
+                    *entry = (*entry + dt / 0.42).min(1.0);
+                } else if target_b < *entry {
+                    *entry = (*entry - dt / 0.42).max(0.0);
+                }
+                if (*entry - target_b).abs() > 0.002 {
+                    any_thumb_anim = true;
+                }
+            } else {
+                *entry = target_b;
+            }
+        }
+        if any_thumb_anim {
+            ctx.request_repaint();
+        }
         let folder_header = in_folder
             .and_then(|fi| self.library.get(fi))
             .map(|f| (f.name.clone(), f.children.len()));
 
+        let bg_fill = self.bg_surface.solid.unwrap_or(BG);
+        let bg_tex_opt = self.bg_surface.current_tex(ctx).cloned();
+        let card_tex_opt = self.card_surface.current_tex(ctx).cloned();
+        let has_bg_media = bg_tex_opt.is_some();
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(bg_fill))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
+                // Full-window crisp Background (image, SVG, animated GIF, or looping video — NO forced blur!)
+                if let Some(wp) = &bg_tex_opt {
+                    let base = fit_aspect_rect(rect, wp.aspect_ratio());
+                    let cover = (rect.width() / base.width())
+                        .max(rect.height() / base.height())
+                        .max(1.0);
+                    let wr = Rect::from_center_size(rect.center(), base.size() * cover);
+                    ui.painter().image(
+                        wp.id(),
+                        wr,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 75),
+                    );
+                }
                 let cx = rect.center().x;
                 let cy = rect.center().y - 34.0;
                 let scale = (rect.width() / 960.0).clamp(0.85, 1.35);
@@ -2543,7 +5282,26 @@ impl StreamdApp {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(top_r), |ui| {
                         ui.horizontal(|ui| {
                             if icon_btn(ui, Vec2::new(28.0, 28.0), draw_back).clicked() {
+                                if let Some(fi) = in_folder {
+                                    if let Some(f) = self.library.get_mut(fi) {
+                                        f.last_idx = self.folder_carousel_target;
+                                        if let Some(cur_ch) = f.children.get(f.last_idx) {
+                                            if let Some(t) = cur_ch
+                                                .resume_thumb
+                                                .clone()
+                                                .or_else(|| cur_ch.poster_thumb.clone())
+                                            {
+                                                f.poster_thumb = Some(t);
+                                            }
+                                        }
+                                    }
+                                }
                                 self.active_folder = None;
+                                self.folder_entered_at = Instant::now();
+                                self.card_menu_idx = None;
+                                self.card_menu_visual_idx = None;
+                                self.card_menu_t = 0.0;
+                                self.save_library();
                                 return;
                             }
                             ui.label(
@@ -2552,15 +5310,8 @@ impl StreamdApp {
                                     .color(Color32::WHITE),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Slideshow")
-                                                .size(13.0)
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-                                    )
+                                if icon_btn(ui, Vec2::new(28.0, 28.0), draw_play)
+                                    .on_hover_text("Play Slideshow")
                                     .clicked()
                                 {
                                     if let Some(it) = items_slice.get(cur_target).cloned() {
@@ -2582,9 +5333,9 @@ impl StreamdApp {
                     let h = w * 9.0 / 16.0;
                     let sign = if d >= 0.0 { 1.0 } else { -1.0 };
                     let x_off = if ad <= 1.0 {
-                        sign * ad * 300.0 * scale
+                        sign * ad * 340.0 * scale
                     } else {
-                        sign * (300.0 + (ad - 1.0) * 190.0) * scale
+                        sign * (340.0 + (ad - 1.0) * 215.0) * scale
                     };
                     let dim = if ad <= 1.0 {
                         ad * 0.45
@@ -2602,9 +5353,9 @@ impl StreamdApp {
                     db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
                 });
 
-                let is_input_card = |idx: usize| in_folder.is_none() && idx == 0;
+                let is_input_card = |idx: usize| !in_search && in_folder.is_none() && idx == 0;
                 let item_for = |idx: usize| -> Option<&LibraryItem> {
-                    if in_folder.is_some() {
+                    if in_search || in_folder.is_some() {
                         items_slice.get(idx)
                     } else if idx > 0 {
                         items_slice.get(idx - 1)
@@ -2614,108 +5365,230 @@ impl StreamdApp {
                 };
 
                 // 1. Real blurred mirrored floor reflections
-                for &idx in &order {
-                    let d = idx as f32 - cur_pos;
-                    if d.abs() > 2.6 {
-                        continue;
-                    }
-                    let (cr, dim) = card_geom(d);
-                    let is_center = idx == cur_target && d.abs() < 0.15;
-                    let ref_h = (cr.height() * 0.44).min(104.0 * scale);
-                    let rr = Rect::from_min_size(
-                        Pos2::new(cr.left(), cr.bottom() + 2.0),
-                        Vec2::new(cr.width(), ref_h),
-                    );
+                if self.show_reflections {
+                    for &idx in &order {
+                        let d = idx as f32 - cur_pos;
+                        if d.abs() > 2.6 {
+                            continue;
+                        }
+                        let (cr, dim) = card_geom(d);
+                        let is_center = idx == cur_target && d.abs() < 0.15;
+                        let ref_h = (cr.height() * 0.44).min(104.0 * scale);
+                        let rr = Rect::from_min_size(
+                            Pos2::new(cr.left(), cr.bottom() + 2.0),
+                            Vec2::new(cr.width(), ref_h),
+                        );
 
-                    if is_input_card(idx) {
-                        let mid_y = rr.top() + ref_h * 0.45;
-                        let top_a = ((1.0 - dim) * 58.0) as u8;
-                        let mid_a = ((1.0 - dim) * 14.0) as u8;
-                        paint_fade_v(
-                            ui.painter(),
-                            Rect::from_min_max(rr.min, Pos2::new(rr.right(), mid_y)),
-                            Color32::from_rgba_unmultiplied(
-                                CARD_PAPER.r(),
-                                CARD_PAPER.g(),
-                                CARD_PAPER.b(),
-                                top_a,
-                            ),
-                            Color32::from_rgba_unmultiplied(
-                                CARD_PAPER.r(),
-                                CARD_PAPER.g(),
-                                CARD_PAPER.b(),
-                                mid_a,
-                            ),
-                        );
-                        paint_fade_v(
-                            ui.painter(),
-                            Rect::from_min_max(Pos2::new(rr.left(), mid_y), rr.max),
-                            Color32::from_rgba_unmultiplied(
-                                CARD_PAPER.r(),
-                                CARD_PAPER.g(),
-                                CARD_PAPER.b(),
-                                mid_a,
-                            ),
-                            Color32::TRANSPARENT,
-                        );
-                    } else if let Some(item) = item_for(idx) {
-                        let tex_opt = if is_center {
-                            item.resume_thumb.as_ref().or(item.poster_thumb.as_ref())
-                        } else {
-                            item.poster_thumb.as_ref().or(item.resume_thumb.as_ref())
-                        };
-                        if let Some(tex) = tex_opt {
-                            let fit_cr = fit_aspect_rect(cr, tex.aspect_ratio());
-                            let fit_rr = Rect::from_min_size(
-                                Pos2::new(fit_cr.left(), cr.bottom() + 2.0),
-                                Vec2::new(fit_cr.width(), ref_h),
-                            );
-                            let tint_a = ((1.0 - dim)
-                                * 120.0
-                                * if is_center { center_refl_fade } else { 1.0 })
-                                as u8;
-                            if tint_a > 2 {
+                        let refl_enter = if is_center { 1.0 } else { side_enter_fade };
+                        if is_input_card(idx) && refl_enter > 0.02 {
+                            let top_a = ((1.0 - dim) * 90.0 * refl_enter) as u8;
+                            let base_c = self.card_surface.solid.unwrap_or(CARD_PAPER);
+                            if let Some(ctex) = &card_tex_opt {
                                 ui.painter().image(
-                                    tex.id(),
-                                    fit_rr,
+                                    ctex.id(),
+                                    rr,
                                     Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.58)),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, tint_a),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, top_a),
                                 );
-                                paint_frosted(
-                                    ui.painter(),
-                                    &self.blur,
-                                    fit_rr,
-                                    [0.055, 0.055, 0.059, 0.35],
-                                    if is_center { center_refl_fade } else { 1.0 },
-                                    false,
-                                );
-                                let mid_y = rr.top() + ref_h * 0.42;
-                                paint_fade_v(
-                                    ui.painter(),
-                                    Rect::from_min_max(rr.min, Pos2::new(rr.right(), mid_y)),
-                                    Color32::from_rgba_unmultiplied(14, 14, 15, 115),
-                                    Color32::from_rgba_unmultiplied(14, 14, 15, 228),
-                                );
-                                paint_fade_v(
-                                    ui.painter(),
-                                    Rect::from_min_max(Pos2::new(rr.left(), mid_y), rr.max),
-                                    Color32::from_rgba_unmultiplied(14, 14, 15, 228),
-                                    BG,
+                            } else {
+                                ui.painter().rect_filled(
+                                    rr,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(
+                                        base_c.r(),
+                                        base_c.g(),
+                                        base_c.b(),
+                                        top_a,
+                                    ),
                                 );
                             }
-                        } else {
-                            let top_a = ((1.0 - dim) * 42.0) as u8;
-                            paint_fade_v(
+                            paint_frosted(
                                 ui.painter(),
+                                &self.blur,
                                 rr,
-                                Color32::from_rgba_unmultiplied(
-                                    CARD_DARK.r(),
-                                    CARD_DARK.g(),
-                                    CARD_DARK.b(),
-                                    top_a,
-                                ),
-                                Color32::TRANSPARENT,
+                                [
+                                    bg_fill.r() as f32 / 255.0,
+                                    bg_fill.g() as f32 / 255.0,
+                                    bg_fill.b() as f32 / 255.0,
+                                    if has_bg_media { 0.25 } else { 0.35 },
+                                ],
+                                1.0,
+                                false,
                             );
+                            if !has_bg_media {
+                                paint_fade_v(
+                                    ui.painter(),
+                                    rr,
+                                    Color32::from_rgba_unmultiplied(
+                                        bg_fill.r(),
+                                        bg_fill.g(),
+                                        bg_fill.b(),
+                                        if self.soft_reflection_edges { 135 } else { 110 },
+                                    ),
+                                    bg_fill,
+                                );
+                                if self.soft_reflection_edges {
+                                    let ew = rr.width() * 0.22;
+                                    let clear_bg = Color32::from_rgba_unmultiplied(
+                                        bg_fill.r(),
+                                        bg_fill.g(),
+                                        bg_fill.b(),
+                                        0,
+                                    );
+                                    paint_fade_h(
+                                        ui.painter(),
+                                        Rect::from_min_size(rr.min, Vec2::new(ew, rr.height())),
+                                        bg_fill,
+                                        clear_bg,
+                                    );
+                                    paint_fade_h(
+                                        ui.painter(),
+                                        Rect::from_min_size(
+                                            Pos2::new(rr.right() - ew, rr.top()),
+                                            Vec2::new(ew, rr.height()),
+                                        ),
+                                        clear_bg,
+                                        bg_fill,
+                                    );
+                                }
+                            }
+                        } else if let Some(item) = item_for(idx) {
+                            let blend = self
+                                .thumb_blend
+                                .get(&item.source)
+                                .copied()
+                                .unwrap_or(if is_center { 1.0 } else { 0.0 });
+                            let t_b = smoothstep(blend);
+                            let (tex_a, tex_b) = match (&item.poster_thumb, &item.resume_thumb) {
+                                (Some(p), Some(r)) if p.id() != r.id() => (Some(p), Some(r)),
+                                (Some(p), _) => (Some(p), None),
+                                (None, Some(r)) => (Some(r), None),
+                                (None, None) => (None, None),
+                            };
+                            if let Some(p) = tex_a {
+                                let ar = if let Some(r) = tex_b {
+                                    p.aspect_ratio() + (r.aspect_ratio() - p.aspect_ratio()) * t_b
+                                } else {
+                                    p.aspect_ratio()
+                                };
+                                let fit_cr = fit_aspect_rect(cr, ar);
+                                let fit_rr = Rect::from_min_size(
+                                    Pos2::new(fit_cr.left(), fit_cr.bottom() + 2.0),
+                                    Vec2::new(fit_cr.width(), ref_h),
+                                );
+                                let rem_fade = match self.removing_card {
+                                    Some((ri, since)) if ri == idx => {
+                                        1.0 - smoothstep(
+                                            (since.elapsed().as_secs_f32() / 0.30).clamp(0.0, 1.0),
+                                        )
+                                    }
+                                    _ => 1.0,
+                                };
+                                let vis_mult = rem_fade * refl_enter;
+                                let tint_a = ((1.0 - dim) * 115.0 * vis_mult) as u8;
+                                if tint_a > 2 {
+                                    let uv = Rect::from_min_max(
+                                        Pos2::new(0.0, 1.0),
+                                        Pos2::new(1.0, 0.58),
+                                    );
+                                    if let Some(r) = tex_b {
+                                        let a_p = (tint_a as f32 * (1.0 - t_b)) as u8;
+                                        let a_r = (tint_a as f32 * t_b) as u8;
+                                        if a_p > 1 {
+                                            ui.painter().image(
+                                                p.id(),
+                                                fit_rr,
+                                                uv,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, a_p),
+                                            );
+                                        }
+                                        if a_r > 1 {
+                                            ui.painter().image(
+                                                r.id(),
+                                                fit_rr,
+                                                uv,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, a_r),
+                                            );
+                                        }
+                                    } else {
+                                        ui.painter().image(
+                                            p.id(),
+                                            fit_rr,
+                                            uv,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, tint_a),
+                                        );
+                                    }
+                                    // Always full-radius GPU-blur reflections (1.0 alpha) so the unblurred
+                                    // reflection never shows through during fade-in/out; `tint_a` already
+                                    // encodes `vis_mult`.
+                                    paint_frosted(
+                                        ui.painter(),
+                                        &self.blur,
+                                        fit_rr,
+                                        [
+                                            bg_fill.r() as f32 / 255.0,
+                                            bg_fill.g() as f32 / 255.0,
+                                            bg_fill.b() as f32 / 255.0,
+                                            if has_bg_media { 0.25 } else { 0.36 },
+                                        ],
+                                        1.0,
+                                        false,
+                                    );
+                                    if !has_bg_media {
+                                        paint_fade_v(
+                                            ui.painter(),
+                                            fit_rr,
+                                            Color32::from_rgba_unmultiplied(
+                                                bg_fill.r(),
+                                                bg_fill.g(),
+                                                bg_fill.b(),
+                                                if self.soft_reflection_edges { 135 } else { 110 },
+                                            ),
+                                            bg_fill,
+                                        );
+                                        if self.soft_reflection_edges {
+                                            let ew = fit_rr.width() * 0.22;
+                                            let clear_bg = Color32::from_rgba_unmultiplied(
+                                                bg_fill.r(),
+                                                bg_fill.g(),
+                                                bg_fill.b(),
+                                                0,
+                                            );
+                                            paint_fade_h(
+                                                ui.painter(),
+                                                Rect::from_min_size(
+                                                    fit_rr.min,
+                                                    Vec2::new(ew, fit_rr.height()),
+                                                ),
+                                                bg_fill,
+                                                clear_bg,
+                                            );
+                                            paint_fade_h(
+                                                ui.painter(),
+                                                Rect::from_min_size(
+                                                    Pos2::new(fit_rr.right() - ew, fit_rr.top()),
+                                                    Vec2::new(ew, fit_rr.height()),
+                                                ),
+                                                clear_bg,
+                                                bg_fill,
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if refl_enter > 0.02 {
+                                let top_a = ((1.0 - dim) * 42.0 * refl_enter) as u8;
+                                paint_fade_v(
+                                    ui.painter(),
+                                    rr,
+                                    Color32::from_rgba_unmultiplied(
+                                        CARD_DARK.r(),
+                                        CARD_DARK.g(),
+                                        CARD_DARK.b(),
+                                        top_a,
+                                    ),
+                                    Color32::TRANSPARENT,
+                                );
+                            }
                         }
                     }
                 }
@@ -2728,38 +5601,100 @@ impl StreamdApp {
                     }
                     let (mut cr, dim) = card_geom(d);
                     let is_center = idx == cur_target && d.abs() < 0.15;
-                    if is_center && !is_input_card(idx) && self.dismiss_y < -0.5 {
-                        cr = cr.translate(Vec2::new(0.0, self.dismiss_y));
-                    }
+                    let card_rem_vis = match self.removing_card {
+                        Some((ri, since)) if ri == idx => {
+                            let p = ease_in_out_cubic(
+                                (since.elapsed().as_secs_f32() / 0.30).clamp(0.0, 1.0),
+                            );
+                            cr = cr.translate(Vec2::new(0.0, -140.0 * p));
+                            (1.0 - p).clamp(0.0, 1.0)
+                        }
+                        _ => 1.0,
+                    };
 
                     if is_input_card(idx) {
-                        ui.painter().rect_filled(cr, CornerRadius::ZERO, CARD_PAPER);
+                        let custom_card =
+                            card_tex_opt.is_some() || self.card_surface.solid.is_some();
+                        if let Some(ctex) = &card_tex_opt {
+                            let base = fit_aspect_rect(cr, ctex.aspect_ratio());
+                            let cover = (cr.width() / base.width())
+                                .max(cr.height() / base.height())
+                                .max(1.0);
+                            let full_c = Rect::from_center_size(cr.center(), base.size() * cover);
+                            ui.painter().with_clip_rect(cr).image(
+                                ctex.id(),
+                                full_c,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else if let Some(col) = self.card_surface.solid {
+                            ui.painter().rect_filled(cr, CornerRadius::ZERO, col);
+                        } else {
+                            ui.painter().rect_filled(cr, CornerRadius::ZERO, CARD_PAPER);
+                        }
                         let pad_x = cr.width() * 0.07;
                         let bar_h = (46.0 * (cr.width() / (400.0 * scale))).clamp(28.0, 50.0);
-                        let shift_up = if is_center {
-                            expo_out(self.hdrs_anim) * (cr.height() * 0.28)
-                        } else {
-                            0.0
-                        };
+                        let shift_up = expo_out(self.hdrs_anim) * (cr.height() * 0.28);
                         let bar_r = Rect::from_min_size(
                             Pos2::new(cr.left() + pad_x, cr.center().y - bar_h * 0.5 - shift_up),
                             Vec2::new(cr.width() - pad_x * 2.0, bar_h),
                         );
-                        ui.painter()
-                            .rect_filled(bar_r, CornerRadius::ZERO, Color32::WHITE);
+                        let card_base_col = self.card_surface.solid.unwrap_or(CARD_PAPER);
+                        let card_lum = (0.299 * card_base_col.r() as f32
+                            + 0.587 * card_base_col.g() as f32
+                            + 0.114 * card_base_col.b() as f32)
+                            / 255.0;
+                        let card_is_dark = card_tex_opt.is_some() || card_lum < 0.48;
+                        let ink_main = if card_is_dark {
+                            Color32::from_gray(240)
+                        } else {
+                            Color32::from_rgb(20, 20, 22)
+                        };
+                        let ink_muted = if card_is_dark {
+                            Color32::from_gray(175)
+                        } else {
+                            Color32::from_rgb(85, 85, 79)
+                        };
+                        let ink_opt = if card_is_dark {
+                            Color32::from_gray(210)
+                        } else {
+                            Color32::from_rgb(55, 55, 52)
+                        };
+                        let sub_box_fill = if card_is_dark {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 225)
+                        };
+                        if custom_card {
+                            // Unified translucent frosted input bar adapted to light/dark Card Wallpaper!
+                            let tint = if card_is_dark {
+                                [1.0, 1.0, 1.0, 0.12]
+                            } else {
+                                [1.0, 1.0, 1.0, 0.55]
+                            };
+                            paint_frosted(ui.painter(), &self.blur, bar_r, tint, 1.0, false);
+                        } else {
+                            ui.painter()
+                                .rect_filled(bar_r, CornerRadius::ZERO, Color32::WHITE);
+                        }
 
                         let act_r = Rect::from_min_size(
                             Pos2::new(bar_r.right() - bar_h, bar_r.top()),
                             Vec2::new(bar_h, bar_h),
                         );
-                        ui.painter().rect_filled(act_r, CornerRadius::ZERO, BG);
+                        let (act_bg, act_fg) = if card_is_dark {
+                            (Color32::from_rgb(235, 235, 232), BG)
+                        } else {
+                            (BG, TEXT_MAIN)
+                        };
+                        ui.painter().rect_filled(act_r, CornerRadius::ZERO, act_bg);
 
                         if !self.url.trim().is_empty() {
-                            draw_play(ui.painter(), act_r, TEXT_MAIN);
+                            draw_play(ui.painter(), act_r, act_fg);
                         } else {
                             let pc = act_r.center();
                             let arm = bar_h * 0.17;
-                            let pst = Stroke::new(2.0_f32, TEXT_MAIN);
+                            let pst = Stroke::new(2.0_f32, act_fg);
                             ui.painter().line_segment(
                                 [Pos2::new(pc.x, pc.y - arm), Pos2::new(pc.x, pc.y + arm)],
                                 pst,
@@ -2776,12 +5711,14 @@ impl StreamdApp {
                                 Pos2::new(act_r.left(), bar_r.bottom()),
                             );
                             ui.scope_builder(egui::UiBuilder::new().max_rect(input_r), |ui| {
-                                ui.visuals_mut().override_text_color =
-                                    Some(Color32::from_rgb(20, 20, 22));
+                                ui.visuals_mut().override_text_color = Some(ink_main);
                                 ui.visuals_mut().selection.bg_fill =
                                     Color32::from_rgba_unmultiplied(77, 148, 255, 70);
                                 let te = egui::TextEdit::singleline(&mut self.url)
-                                    .hint_text("Paste a link or open a file")
+                                    .hint_text(
+                                        egui::RichText::new("Paste a link or open a file")
+                                            .color(ink_muted),
+                                    )
                                     .font(FontId::proportional(14.0))
                                     .frame(false)
                                     .margin(Margin::symmetric(12, ((bar_h - 19.0) * 0.5) as i8))
@@ -2797,12 +5734,8 @@ impl StreamdApp {
                             if act_resp.clicked() {
                                 if !self.url.trim().is_empty() {
                                     self.start_open_url();
-                                } else if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                    if is_photo_ext(&p) {
-                                        self.open_photo_path(p, false, ctx);
-                                    } else {
-                                        self.open_local_path(p, true);
-                                    }
+                                } else {
+                                    pick_any_clicked = true;
                                 }
                             }
 
@@ -2824,35 +5757,18 @@ impl StreamdApp {
                                                 })
                                                 .size(12.5)
                                                 .strong()
-                                                .color(Color32::from_rgb(55, 55, 52)),
+                                                .color(ink_opt),
                                             )
+                                            .frame(false)
                                             .fill(Color32::TRANSPARENT),
                                         )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
                                     {
                                         self.show_hdrs = !self.show_hdrs;
                                     }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Open Folder")
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(Color32::from_rgb(55, 55, 52)),
-                                            )
-                                            .fill(Color32::TRANSPARENT),
-                                        )
-                                        .clicked()
-                                    {
-                                        pick_folder_clicked = true;
-                                    }
                                     if self.opening {
-                                        ui.label(
-                                            egui::RichText::new("Opening…")
-                                                .size(12.5)
-                                                .strong()
-                                                .color(ACCENT_BLUE),
-                                        );
+                                        ui_twin_trace(ui, &self.blur, 6.0, ink_opt);
                                     }
                                 });
 
@@ -2860,8 +5776,7 @@ impl StreamdApp {
                                     let a = expo_out(self.hdrs_anim);
                                     ui.scope(|ui| {
                                         ui.set_opacity(a);
-                                        ui.visuals_mut().override_text_color =
-                                            Some(Color32::from_rgb(20, 20, 22));
+                                        ui.visuals_mut().override_text_color = Some(ink_main);
                                         let fw = opt_area.width();
                                         for (val, hint) in [
                                             (&mut self.referer, "Referer"),
@@ -2872,15 +5787,33 @@ impl StreamdApp {
                                                 ui.cursor().min,
                                                 Vec2::new(fw, 26.0),
                                             );
-                                            ui.painter().rect_filled(
-                                                r,
-                                                CornerRadius::ZERO,
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 215),
-                                            );
+                                            if custom_card {
+                                                let tint = if card_is_dark {
+                                                    [1.0, 1.0, 1.0, 0.10]
+                                                } else {
+                                                    [1.0, 1.0, 1.0, 0.55]
+                                                };
+                                                paint_frosted(
+                                                    ui.painter(),
+                                                    &self.blur,
+                                                    r,
+                                                    tint,
+                                                    a,
+                                                    false,
+                                                );
+                                            } else {
+                                                ui.painter().rect_filled(
+                                                    r,
+                                                    CornerRadius::ZERO,
+                                                    sub_box_fill,
+                                                );
+                                            }
                                             ui.add_sized(
                                                 Vec2::new(fw, 26.0),
                                                 egui::TextEdit::singleline(val)
-                                                    .hint_text(hint)
+                                                    .hint_text(
+                                                        egui::RichText::new(hint).color(ink_muted),
+                                                    )
                                                     .font(FontId::proportional(12.0))
                                                     .frame(false)
                                                     .margin(Margin::symmetric(8, 4)),
@@ -2895,12 +5828,12 @@ impl StreamdApp {
                                                         )
                                                         .size(11.5)
                                                         .strong()
-                                                        .color(Color32::from_rgb(35, 35, 38)),
+                                                        .color(ink_opt),
                                                     )
-                                                    .fill(Color32::from_rgba_unmultiplied(
-                                                        255, 255, 255, 190,
-                                                    )),
+                                                    .frame(false)
+                                                    .fill(sub_box_fill),
                                                 )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
                                                 self.seed_file = rfd::FileDialog::new().pick_file();
@@ -2913,16 +5846,42 @@ impl StreamdApp {
                                                 ui.label(
                                                     egui::RichText::new(n)
                                                         .size(11.5)
-                                                        .color(Color32::from_rgb(60, 60, 58)),
+                                                        .color(ink_muted),
                                                 );
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new("x")
-                                                            .fill(Color32::TRANSPARENT),
-                                                    )
-                                                    .clicked()
+                                                if icon_btn(
+                                                    ui,
+                                                    Vec2::new(18.0, 18.0),
+                                                    draw_close_x_small,
+                                                )
+                                                .clicked()
                                                 {
                                                     self.seed_file = None;
+                                                }
+                                            }
+                                            if !self.url.trim().is_empty() {
+                                                let save_lbl = match self.offline_save_pct {
+                                                    Some(p) => {
+                                                        format!("Saving… {:.0}%", p * 100.0)
+                                                    }
+                                                    None => "Save Offline".into(),
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(save_lbl)
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(ink_opt),
+                                                        )
+                                                        .frame(false)
+                                                        .fill(sub_box_fill),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                    && self.offline_save_rx.is_none()
+                                                {
+                                                    let u = self.url.trim().to_string();
+                                                    self.start_save_offline(None, u, "video.mp4");
                                                 }
                                             }
                                         });
@@ -2930,14 +5889,33 @@ impl StreamdApp {
                                 }
                             });
                         } else {
-                            ui.painter().text(
+                            let input_r = Rect::from_min_max(
+                                bar_r.min,
+                                Pos2::new(act_r.left() - 4.0, bar_r.bottom()),
+                            );
+                            let (bar_txt, bar_col) = if !self.url.is_empty() {
+                                (self.url.as_str(), ink_main)
+                            } else {
+                                ("Paste a link or open a file", ink_muted)
+                            };
+                            let card_scale = cr.width() / (400.0 * scale);
+                            ui.painter().with_clip_rect(input_r).text(
                                 Pos2::new(bar_r.left() + 12.0, bar_r.center().y),
                                 Align2::LEFT_CENTER,
-                                "Paste a link or open a file",
-                                FontId::proportional(
-                                    (13.0 * (cr.width() / (400.0 * scale))).max(10.0),
-                                ),
-                                Color32::from_rgb(85, 85, 79),
+                                bar_txt,
+                                FontId::proportional((13.0 * card_scale).max(10.0)),
+                                bar_col,
+                            );
+                            ui.painter().text(
+                                Pos2::new(bar_r.left(), bar_r.bottom() + 14.0 * card_scale),
+                                Align2::LEFT_CENTER,
+                                if self.show_hdrs {
+                                    "Hide options"
+                                } else {
+                                    "More options"
+                                },
+                                FontId::proportional((12.0 * card_scale).max(9.5)),
+                                ink_opt,
                             );
                             if ui
                                 .interact(cr, egui::Id::new("cf_card_0"), Sense::click())
@@ -2947,47 +5925,86 @@ impl StreamdApp {
                             }
                         }
                     } else if let Some(item) = item_for(idx) {
-                        // Subtle stacked edge behind Folder cards so folders are immediately distinct!
-                        if item.kind == MediaKind::Folder {
-                            let stack_r = Rect::from_min_size(
-                                Pos2::new(cr.left() + 8.0, cr.top() - 6.0),
-                                Vec2::new(cr.width() - 16.0, 6.0),
-                            );
-                            ui.painter().rect_filled(
-                                stack_r,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 30),
-                            );
-                        }
-
-                        ui.painter()
-                            .rect_filled(cr, CornerRadius::ZERO, Color32::BLACK);
-                        let chosen_thumb = if is_center {
-                            item.resume_thumb.as_ref().or(item.poster_thumb.as_ref())
-                        } else {
-                            item.poster_thumb.as_ref().or(item.resume_thumb.as_ref())
+                        let blend = self
+                            .thumb_blend
+                            .get(&item.source)
+                            .copied()
+                            .unwrap_or(if is_center { 1.0 } else { 0.0 });
+                        let t_b = smoothstep(blend);
+                        let (tex_a, tex_b) = match (&item.poster_thumb, &item.resume_thumb) {
+                            (Some(p), Some(r)) if p.id() != r.id() => (Some(p), Some(r)),
+                            (Some(p), _) => (Some(p), None),
+                            (None, Some(r)) => (Some(r), None),
+                            (None, None) => (None, None),
                         };
 
-                        if let Some(tex) = chosen_thumb {
-                            let img_rect = fit_aspect_rect(cr, tex.aspect_ratio());
-                            ui.painter().image(
-                                tex.id(),
-                                img_rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
+                        // Hug the media's natural aspect ratio directly — ZERO black bars, ZERO folder top strip!
+                        let draw_cr = if let Some(p) = tex_a {
+                            let ar = if let Some(r) = tex_b {
+                                p.aspect_ratio() + (r.aspect_ratio() - p.aspect_ratio()) * t_b
+                            } else {
+                                p.aspect_ratio()
+                            };
+                            fit_aspect_rect(cr, ar)
+                        } else {
+                            cr
+                        };
+
+                        if let Some(p) = tex_a {
+                            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                            if let Some(r) = tex_b {
+                                if t_b <= 0.005 {
+                                    ui.painter().image(p.id(), draw_cr, uv, Color32::WHITE);
+                                } else if t_b >= 0.995 {
+                                    ui.painter().image(r.id(), draw_cr, uv, Color32::WHITE);
+                                } else {
+                                    // Smooth crossfade + bell-curve GPU blur-in / blur-out transition!
+                                    ui.painter().image(p.id(), draw_cr, uv, Color32::WHITE);
+                                    ui.painter().image(
+                                        r.id(),
+                                        draw_cr,
+                                        uv,
+                                        Color32::from_rgba_unmultiplied(
+                                            255,
+                                            255,
+                                            255,
+                                            (t_b * 255.0) as u8,
+                                        ),
+                                    );
+                                    let blur_a =
+                                        (t_b * std::f32::consts::PI).sin().powf(0.85) * 0.92;
+                                    if blur_a > 0.02 {
+                                        paint_frosted(
+                                            ui.painter(),
+                                            &self.blur,
+                                            draw_cr,
+                                            [0.0, 0.0, 0.0, 0.0],
+                                            blur_a,
+                                            false,
+                                        );
+                                    }
+                                }
+                            } else {
+                                ui.painter().image(p.id(), draw_cr, uv, Color32::WHITE);
+                            }
                             paint_fade_v(
                                 ui.painter(),
                                 Rect::from_min_size(
-                                    Pos2::new(cr.left(), cr.bottom() - cr.height() * 0.42),
-                                    Vec2::new(cr.width(), cr.height() * 0.42),
+                                    Pos2::new(
+                                        draw_cr.left(),
+                                        draw_cr.bottom() - draw_cr.height() * 0.42,
+                                    ),
+                                    Vec2::new(draw_cr.width(), draw_cr.height() * 0.42),
                                 ),
                                 Color32::TRANSPARENT,
                                 Color32::from_rgba_unmultiplied(0, 0, 0, 215),
                             );
                         } else {
-                            ui.painter().rect_filled(cr, CornerRadius::ZERO, CARD_DARK);
+                            ui.painter()
+                                .rect_filled(draw_cr, CornerRadius::ZERO, CARD_DARK);
                         }
+                        // Update outer `cr` (do NOT shadow!) so the distance-dim overlay below hugs draw_cr exactly!
+                        cr = draw_cr;
 
                         if is_center && item.kind == MediaKind::Video && start_over_fade > 0.02 {
                             draw_play(
@@ -3025,7 +6042,7 @@ impl StreamdApp {
                                         fmt_time_precise(item.duration, item.duration)
                                     )
                                 } else {
-                                    "NEW".into()
+                                    "VIDEO".into()
                                 }
                             }
                         };
@@ -3068,16 +6085,48 @@ impl StreamdApp {
                             }
                         }
 
+                        // Press-and-hold (380ms) OR right-click opens sleek card context menu!
                         let card_resp = ui.interact(
                             cr,
                             egui::Id::new(("cf_card", in_folder, idx)),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         );
+                        if card_resp.secondary_clicked() {
+                            if self.card_menu_idx == Some(idx) {
+                                self.card_menu_idx = None;
+                            } else {
+                                self.card_menu_idx = Some(idx);
+                            }
+                            self.hold_card = None;
+                        } else if card_resp.is_pointer_button_down_on()
+                            && self.card_menu_idx.is_none()
+                        {
+                            match self.hold_card {
+                                Some((h_idx, since)) if h_idx == idx => {
+                                    if since.elapsed() >= Duration::from_millis(360) {
+                                        self.card_menu_idx = Some(idx);
+                                        self.hold_card = None;
+                                    } else {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                _ => {
+                                    self.hold_card = Some((idx, Instant::now()));
+                                    ctx.request_repaint();
+                                }
+                            }
+                        } else if let Some((h_idx, _)) = self.hold_card {
+                            if h_idx == idx {
+                                self.hold_card = None;
+                            }
+                        }
+
                         let mut clicked_start_over = false;
                         if is_center
                             && item.kind == MediaKind::Video
                             && item.position > 0.5
                             && start_over_fade > 0.02
+                            && self.card_menu_idx.is_none()
                         {
                             let so_r = Rect::from_min_size(
                                 Pos2::new(cr.right() - 88.0, cr.top() + 10.0),
@@ -3117,7 +6166,13 @@ impl StreamdApp {
                             }
                         }
 
-                        if !clicked_start_over && card_resp.clicked() {
+                        // Clicking on the blurred area of the open card menu closes it smoothly!
+                        if self.card_menu_idx == Some(idx) && card_resp.clicked() {
+                            self.card_menu_idx = None;
+                        } else if !clicked_start_over
+                            && self.card_menu_idx.is_none()
+                            && card_resp.clicked()
+                        {
                             if is_center {
                                 if item.kind == MediaKind::Folder {
                                     enter_folder_idx = Some(idx - 1);
@@ -3128,13 +6183,158 @@ impl StreamdApp {
                                 new_target = Some(idx);
                             }
                         }
+
+                        // Smoothly animated frosted Action Overlay (blurs IN and unblurs OUT cleanly!)
+                        if self.card_menu_visual_idx == Some(idx) && self.card_menu_t > 0.005 {
+                            if self.card_menu_idx == Some(idx) {
+                                menu_card_rect = Some(cr);
+                            }
+                            let ma = smoothstep(self.card_menu_t);
+                            paint_frosted(
+                                ui.painter(),
+                                &self.blur,
+                                cr,
+                                [0.04, 0.04, 0.05, 0.65],
+                                ma,
+                                false,
+                            );
+                            let mw = (cr.width() * 0.56).clamp(156.0, 210.0);
+                            let mh = 110.0;
+                            let mr = Rect::from_center_size(cr.center(), Vec2::new(mw, mh));
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(mr), |ui| {
+                                ui.set_opacity(ma);
+                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 6.0);
+                                if item.kind == MediaKind::Folder && !item.children.is_empty() {
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(mw, 28.0),
+                                            egui::Button::new(
+                                                egui::RichText::new("Slideshow")
+                                                    .size(13.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .frame(false)
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.card_menu_idx = None;
+                                        enter_folder_idx = Some(idx - 1);
+                                        if let Some(first) = item.children.first().cloned() {
+                                            open_item = Some((first, false, true));
+                                        }
+                                    }
+                                } else if item.position > 0.1 {
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(mw, 28.0),
+                                            egui::Button::new(
+                                                egui::RichText::new("Start Over")
+                                                    .size(13.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .frame(false)
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.card_menu_idx = None;
+                                        open_item = Some((item.clone(), true, false));
+                                    }
+                                }
+                                if (in_folder.is_some() || in_search)
+                                    && item.kind != MediaKind::Folder
+                                {
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(mw, 28.0),
+                                            egui::Button::new(
+                                                egui::RichText::new("Add to Home")
+                                                    .size(13.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .frame(false)
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.card_menu_idx = None;
+                                        add_to_home_item = Some(item.clone());
+                                    }
+                                }
+                                if item.is_local {
+                                    #[cfg(target_os = "macos")]
+                                    let reveal_lbl = "Reveal in Finder";
+                                    #[cfg(target_os = "windows")]
+                                    let reveal_lbl = "Reveal in Explorer";
+                                    #[cfg(all(unix, not(target_os = "macos")))]
+                                    let reveal_lbl = "Reveal in Files";
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(mw, 28.0),
+                                            egui::Button::new(
+                                                egui::RichText::new(reveal_lbl)
+                                                    .size(13.0)
+                                                    .color(Color32::from_gray(225)),
+                                            )
+                                            .frame(false)
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.card_menu_idx = None;
+                                        reveal_path_val = Some(item.source.clone());
+                                    }
+                                }
+                                if ui
+                                    .add_sized(
+                                        Vec2::new(mw, 28.0),
+                                        egui::Button::new(
+                                            egui::RichText::new("Remove")
+                                                .size(13.0)
+                                                .color(Color32::from_rgb(255, 110, 110)),
+                                        )
+                                        .frame(false)
+                                        .fill(Color32::TRANSPARENT),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.card_menu_idx = None;
+                                    start_remove_idx = Some(idx);
+                                }
+                            });
+                        }
+
+                        if card_rem_vis < 0.99 {
+                            ui.painter().rect_filled(
+                                cr,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(
+                                    14,
+                                    14,
+                                    15,
+                                    ((1.0 - card_rem_vis) * 255.0) as u8,
+                                ),
+                            );
+                        }
                     }
 
-                    if dim > 0.01 {
+                    // Smooth delayed fade-in on side peek cards when entering/exiting a folder!
+                    let eff_dim = if !is_center {
+                        1.0 - (1.0 - dim) * side_enter_fade
+                    } else {
+                        dim
+                    };
+                    if eff_dim > 0.01 {
                         ui.painter().rect_filled(
                             cr,
                             CornerRadius::ZERO,
-                            Color32::from_rgba_unmultiplied(14, 14, 15, (dim * 255.0) as u8),
+                            Color32::from_rgba_unmultiplied(14, 14, 15, (eff_dim * 255.0) as u8),
                         );
                     }
                 }
@@ -3149,7 +6349,12 @@ impl StreamdApp {
                     }
                 }
 
-                if self.mpv_err.is_some() || !self.err_msg.is_empty() {
+                // Only show URL errors when Card 0 (the input card) is focused!
+                if !in_search
+                    && in_folder.is_none()
+                    && cur_target == 0
+                    && (self.mpv_err.is_some() || !self.err_msg.is_empty())
+                {
                     let foot_w = 400.0 * scale;
                     let foot_y = cy + (400.0 * scale * 9.0 / 16.0) * 0.5 + 18.0;
                     let foot_r = Rect::from_min_size(
@@ -3173,35 +6378,1163 @@ impl StreamdApp {
                         }
                     });
                 }
+
+                // Bottom-right utility bar: [Fading Search bar] · [Smoothly sliding Search] · [Fading Home] · [Polygon Settings]
+                let util_r = Rect::from_min_size(
+                    Pos2::new(rect.right() - 360.0, rect.bottom() - 46.0),
+                    Vec2::new(338.0, 30.0),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(util_r), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        let gear_resp = icon_btn(ui, Vec2::new(28.0, 28.0), draw_modern_gear)
+                            .on_hover_text("Settings");
+                        settings_btn_rect = Some(gear_resp.rect);
+                        if gear_resp.clicked() {
+                            self.settings_open = !self.settings_open;
+                            self.color_picker_target = None;
+                        }
+                        // Smoothly animate Home icon's horizontal slot width so Search glides instead of snapping!
+                        let ha = smoothstep(self.home_btn_t);
+                        if ha > 0.01 {
+                            ui.scope(|ui| {
+                                ui.set_opacity(ha);
+                                if icon_btn(ui, Vec2::new(28.0 * ha, 28.0), draw_home_icon)
+                                    .on_hover_text("Home")
+                                    .clicked()
+                                {
+                                    if let Some(fi) = self.active_folder {
+                                        if let Some(f) = self.library.get_mut(fi) {
+                                            f.last_idx = self.folder_carousel_target;
+                                            if let Some(cur_ch) = f.children.get(f.last_idx) {
+                                                if let Some(t) = cur_ch
+                                                    .resume_thumb
+                                                    .clone()
+                                                    .or_else(|| cur_ch.poster_thumb.clone())
+                                                {
+                                                    f.poster_thumb = Some(t);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    self.active_folder = None;
+                                    self.search_open = false;
+                                    self.search_query.clear();
+                                    self.carousel_target = 0;
+                                    self.folder_entered_at = Instant::now();
+                                    self.save_library();
+                                }
+                            });
+                        }
+                        if icon_btn(ui, Vec2::new(28.0, 28.0), draw_search)
+                            .on_hover_text("Search")
+                            .clicked()
+                        {
+                            self.search_open = !self.search_open;
+                            if !self.search_open {
+                                self.search_query.clear();
+                            }
+                            self.search_carousel_target = 0;
+                            self.search_carousel_pos = 0.0;
+                            self.folder_entered_at = Instant::now();
+                        }
+                        if self.search_t > 0.02 {
+                            let sa = smoothstep(self.search_t);
+                            let sw = 190.0 * sa;
+                            ui.scope(|ui| {
+                                ui.set_opacity(sa);
+                                let sr = Rect::from_min_size(
+                                    Pos2::new(ui.cursor().max.x - sw, util_r.top() + 1.0),
+                                    Vec2::new(sw, 28.0),
+                                );
+                                ui.painter().rect_filled(
+                                    sr,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                );
+                                let resp = ui.add_sized(
+                                    Vec2::new(sw, 28.0),
+                                    egui::TextEdit::singleline(&mut self.search_query)
+                                        .hint_text("Search…")
+                                        .font(FontId::proportional(13.0))
+                                        .frame(false)
+                                        .margin(Margin::symmetric(10, 6)),
+                                );
+                                if resp.changed() {
+                                    self.search_carousel_target = 0;
+                                    self.search_carousel_pos = 0.0;
+                                    self.folder_entered_at = Instant::now();
+                                }
+                            });
+                        }
+                    });
+                });
+
+                // Left-Aligned Minimal Settings Panel (smoothly morphs height for HSV+Hex Color Picker,
+                // includes Reflection & Soft Edge toggles, crisp vector close buttons, click-outside closes!)
+                if self.settings_t > 0.02 {
+                    let sa = smoothstep(self.settings_t);
+                    let pk_a = smoothstep(self.picker_t);
+                    let sw = 272.0;
+                    let sh = 274.0 + 114.0 * pk_a;
+                    let sr = Rect::from_min_size(
+                        Pos2::new(rect.right() - 22.0 - sw, rect.bottom() - 56.0 - sh),
+                        Vec2::new(sw, sh),
+                    );
+                    if self.settings_open {
+                        settings_panel_rect = Some(sr);
+                    }
+                    paint_frosted(
+                        ui.painter(),
+                        &self.blur,
+                        sr,
+                        [0.05, 0.05, 0.06, 0.82],
+                        sa,
+                        false,
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(sr.shrink(16.0)), |ui| {
+                        ui.set_opacity(sa);
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        let row_w = sw - 32.0;
+
+                        // Single-row Background: label + Eyedropper + Folder (+ crisp X reset)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Background")
+                                    .size(13.0)
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                if self.bg_surface.is_set() {
+                                    if icon_btn(ui, Vec2::new(22.0, 22.0), draw_close_x_small)
+                                        .on_hover_text("Reset")
+                                        .clicked()
+                                    {
+                                        self.bg_surface = SurfaceMedia::none();
+                                        if self.color_picker_target == Some(true) {
+                                            self.color_picker_target = None;
+                                        }
+                                    }
+                                }
+                                if icon_btn(ui, Vec2::new(24.0, 24.0), draw_folder_small)
+                                    .on_hover_text("Choose media")
+                                    .clicked()
+                                {
+                                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                        self.bg_surface.solid = None;
+                                        self.load_surface_async(p, true, ctx);
+                                    }
+                                }
+                                if icon_btn(ui, Vec2::new(24.0, 24.0), draw_palette_small)
+                                    .on_hover_text("Pick color")
+                                    .clicked()
+                                {
+                                    if self.color_picker_target == Some(true) {
+                                        self.color_picker_target = None;
+                                    } else {
+                                        let cur = self.bg_surface.solid.unwrap_or(BG);
+                                        let (h, s, v) = rgb_to_hsv(cur);
+                                        self.picker_h = h;
+                                        self.picker_s = s;
+                                        self.picker_v = v;
+                                        self.picker_hex = format!(
+                                            "#{:02X}{:02X}{:02X}",
+                                            cur.r(),
+                                            cur.g(),
+                                            cur.b()
+                                        );
+                                        self.color_picker_target = Some(true);
+                                    }
+                                }
+                            });
+                        });
+
+                        // Single-row Card Wallpaper: label + Eyedropper + Folder (+ crisp X reset)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Card Wallpaper")
+                                    .size(13.0)
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                if self.card_surface.is_set() {
+                                    if icon_btn(ui, Vec2::new(22.0, 22.0), draw_close_x_small)
+                                        .on_hover_text("Reset")
+                                        .clicked()
+                                    {
+                                        self.card_surface = SurfaceMedia::none();
+                                        if self.color_picker_target == Some(false) {
+                                            self.color_picker_target = None;
+                                        }
+                                    }
+                                }
+                                if icon_btn(ui, Vec2::new(24.0, 24.0), draw_folder_small)
+                                    .on_hover_text("Choose media")
+                                    .clicked()
+                                {
+                                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                        self.card_surface.solid = None;
+                                        self.load_surface_async(p, false, ctx);
+                                    }
+                                }
+                                if icon_btn(ui, Vec2::new(24.0, 24.0), draw_palette_small)
+                                    .on_hover_text("Pick color")
+                                    .clicked()
+                                {
+                                    if self.color_picker_target == Some(false) {
+                                        self.color_picker_target = None;
+                                    } else {
+                                        let cur = self.card_surface.solid.unwrap_or(CARD_PAPER);
+                                        let (h, s, v) = rgb_to_hsv(cur);
+                                        self.picker_h = h;
+                                        self.picker_s = s;
+                                        self.picker_v = v;
+                                        self.picker_hex = format!(
+                                            "#{:02X}{:02X}{:02X}",
+                                            cur.r(),
+                                            cur.g(),
+                                            cur.b()
+                                        );
+                                        self.color_picker_target = Some(false);
+                                    }
+                                }
+                            });
+                        });
+
+                        // Smoothly morphing HSV Gradient + Hex Color Picker
+                        if pk_a > 0.02 {
+                            if let Some(is_bg) = self.color_picker_visual {
+                                let pk_h = 108.0 * pk_a;
+                                let (pk_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(row_w, pk_h), Sense::hover());
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(pk_rect), |ui| {
+                                    ui.set_clip_rect(pk_rect);
+                                    ui.set_opacity(sa * pk_a);
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    let mut changed = false;
+                                    // 1. Full-spectrum rainbow Hue bar
+                                    let hue_stops = [
+                                        Color32::from_rgb(255, 0, 0),
+                                        Color32::from_rgb(255, 255, 0),
+                                        Color32::from_rgb(0, 255, 0),
+                                        Color32::from_rgb(0, 255, 255),
+                                        Color32::from_rgb(0, 0, 255),
+                                        Color32::from_rgb(255, 0, 255),
+                                        Color32::from_rgb(255, 0, 0),
+                                    ];
+                                    if let Some(h) = color_gradient_bar(
+                                        ui,
+                                        row_w,
+                                        self.picker_h,
+                                        0.0,
+                                        1.0,
+                                        &hue_stops,
+                                    ) {
+                                        self.picker_h = h;
+                                        changed = true;
+                                    }
+                                    // 2. Saturation bar (gray -> pure hue)
+                                    let sat_lo =
+                                        hsv_to_rgb(self.picker_h, 0.0, self.picker_v.max(0.25));
+                                    let sat_hi =
+                                        hsv_to_rgb(self.picker_h, 1.0, self.picker_v.max(0.25));
+                                    if let Some(s) = color_gradient_bar(
+                                        ui,
+                                        row_w,
+                                        self.picker_s,
+                                        0.0,
+                                        1.0,
+                                        &[sat_lo, sat_hi],
+                                    ) {
+                                        self.picker_s = s;
+                                        changed = true;
+                                    }
+                                    // 3. Brightness / Value bar (black -> full color)
+                                    let val_hi = hsv_to_rgb(self.picker_h, self.picker_s, 1.0);
+                                    if let Some(v) = color_gradient_bar(
+                                        ui,
+                                        row_w,
+                                        self.picker_v,
+                                        0.02,
+                                        1.0,
+                                        &[Color32::BLACK, val_hi],
+                                    ) {
+                                        self.picker_v = v;
+                                        changed = true;
+                                    }
+                                    let mut col =
+                                        hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                                    if changed {
+                                        self.picker_hex = format!(
+                                            "#{:02X}{:02X}{:02X}",
+                                            col.r(),
+                                            col.g(),
+                                            col.b()
+                                        );
+                                    }
+                                    // 4. Live swatch + editable #RRGGBB hex input
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        let (sw_r, _) = ui.allocate_exact_size(
+                                            Vec2::new(22.0, 22.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(sw_r, CornerRadius::ZERO, col);
+                                        let hex_w = row_w - 30.0;
+                                        let hex_r = Rect::from_min_size(
+                                            ui.cursor().min,
+                                            Vec2::new(hex_w, 22.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            hex_r,
+                                            CornerRadius::ZERO,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                                        );
+                                        let hex_resp = ui.add_sized(
+                                            Vec2::new(hex_w, 22.0),
+                                            egui::TextEdit::singleline(&mut self.picker_hex)
+                                                .hint_text("#RRGGBB")
+                                                .font(FontId::proportional(12.0))
+                                                .frame(false)
+                                                .margin(Margin::symmetric(8, 3)),
+                                        );
+                                        if hex_resp.changed() {
+                                            if let Some(parsed) = parse_hex_color(&self.picker_hex)
+                                            {
+                                                let (h, s, v) = rgb_to_hsv(parsed);
+                                                self.picker_h = h;
+                                                self.picker_s = s;
+                                                self.picker_v = v;
+                                                col = parsed;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                    if changed && self.color_picker_target.is_some() {
+                                        if is_bg {
+                                            self.bg_surface.frames.clear();
+                                            self.bg_surface.solid = Some(col);
+                                        } else {
+                                            self.card_surface.frames.clear();
+                                            self.card_surface.solid = Some(col);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+
+                        // Reflections toggle + Soft Edges toggle
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Reflections")
+                                    .size(13.0)
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(if self.show_reflections {
+                                                "On"
+                                            } else {
+                                                "Off"
+                                            })
+                                            .size(12.5)
+                                            .color(
+                                                if self.show_reflections {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_gray(130)
+                                                },
+                                            ),
+                                        )
+                                        .frame(false)
+                                        .fill(Color32::TRANSPARENT),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.show_reflections = !self.show_reflections;
+                                }
+                            });
+                        });
+
+                        ui.horizontal(|ui| {
+                            let lbl_col = if self.show_reflections {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_gray(110)
+                            };
+                            ui.label(
+                                egui::RichText::new("Soft Reflection Edges")
+                                    .size(13.0)
+                                    .color(lbl_col),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(if self.soft_reflection_edges {
+                                                "On"
+                                            } else {
+                                                "Off"
+                                            })
+                                            .size(12.5)
+                                            .color(
+                                                if self.show_reflections
+                                                    && self.soft_reflection_edges
+                                                {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_gray(130)
+                                                },
+                                            ),
+                                        )
+                                        .frame(false)
+                                        .fill(Color32::TRANSPARENT),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.soft_reflection_edges = !self.soft_reflection_edges;
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("AI Auto Dubbing")
+                                            .size(13.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .frame(false)
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings_open = false;
+                                self.color_picker_target = None;
+                                self.ai.refresh_disk_state();
+                                self.ai.delete_all_armed = false;
+                                if !self.ai.is_downloading() {
+                                    self.dl_speed_hist.clear();
+                                }
+                                self.ai_modal_open = true;
+                                ctx.request_repaint();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("GitHub")
+                                            .size(13.0)
+                                            .color(Color32::from_gray(205)),
+                                    )
+                                    .frame(false)
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                ctx.open_url(egui::OpenUrl::new_tab(
+                                    "https://github.com/humairaambreen/streamd",
+                                ));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Clear Library")
+                                            .size(13.0)
+                                            .color(Color32::from_rgb(255, 115, 115)),
+                                    )
+                                    .frame(false)
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings_open = false;
+                                self.clear_confirm_since = Some(Instant::now());
+                                self.clear_confirm_clicks = 0;
+                                ctx.request_repaint();
+                            }
+                        });
+                    });
+                }
+
+                // Minimal fade-in / fade-out Home toast (e.g. "Added to Home Screen")
+                if let Some((msg, since)) = self.home_toast.clone() {
+                    let el = since.elapsed().as_secs_f32();
+                    if el >= 1.9 {
+                        self.home_toast = None;
+                    } else {
+                        let ta = if el < 0.24 {
+                            smoothstep((el / 0.24).clamp(0.0, 1.0))
+                        } else if el < 1.45 {
+                            1.0
+                        } else {
+                            1.0 - smoothstep(((el - 1.45) / 0.45).clamp(0.0, 1.0))
+                        };
+                        let pos = Pos2::new(rect.center().x, rect.bottom() - 40.0);
+                        ui.painter().text(
+                            pos + Vec2::new(0.0, 1.0),
+                            Align2::CENTER_CENTER,
+                            &msg,
+                            FontId::proportional(13.5),
+                            Color32::from_rgba_unmultiplied(0, 0, 0, (ta * 150.0) as u8),
+                        );
+                        ui.painter().text(
+                            pos,
+                            Align2::CENTER_CENTER,
+                            &msg,
+                            FontId::proportional(13.5),
+                            Color32::from_rgba_unmultiplied(235, 235, 232, (ta * 235.0) as u8),
+                        );
+                    }
+                }
+
+                // Minimal borderless bottom-left download status when AI modal is minimized
+                if !self.ai_modal_open && self.ai.is_downloading() {
+                    let (frac, speed_bps, extracting) =
+                        self.ai.tier_pack_progress(self.ai.selected_tier);
+                    let mbps = speed_bps as f64 / (1024.0 * 1024.0);
+                    let lbl = if extracting {
+                        format!("Installing AI · {:.0}%", frac * 100.0)
+                    } else if speed_bps > 0 {
+                        format!("Downloading AI · {:.0}% · {:.1} MB/s", frac * 100.0, mbps)
+                    } else {
+                        format!("Downloading AI · {:.0}%", frac * 100.0)
+                    };
+                    let fg_dl = match self.bg_surface.solid {
+                        Some(c)
+                            if (0.299 * c.r() as f32
+                                + 0.587 * c.g() as f32
+                                + 0.114 * c.b() as f32)
+                                > 150.0 =>
+                        {
+                            Color32::from_gray(75)
+                        }
+                        _ => Color32::from_gray(190),
+                    };
+                    let pill_r = Rect::from_min_size(
+                        Pos2::new(rect.left() + 24.0, rect.bottom() - 34.0),
+                        Vec2::new(300.0, 22.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(pill_r), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui_twin_trace(ui, &self.blur, 5.5, fg_dl);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(lbl).size(11.5).color(fg_dl),
+                                    )
+                                    .frame(false)
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.ai_modal_open = true;
+                            }
+                            if icon_btn(ui, Vec2::new(16.0, 16.0), draw_close_x_small)
+                                .on_hover_text("Cancel download")
+                                .clicked()
+                            {
+                                self.ai.cancel_all_downloads();
+                                self.dl_speed_hist.clear();
+                            }
+                        });
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+
+                // Floating Zero-Border Frosted AI Auto Dubbing Overlay (matches Clear Library & Twin Trace
+                // aesthetic — NO outer box, NO borders; shows sleek Copy Graph `Area` curve while downloading!)
+                if self.ai_modal_t > 0.005 {
+                    let aa = smoothstep(self.ai_modal_t);
+                    paint_frosted(
+                        ui.painter(),
+                        &self.blur,
+                        rect,
+                        [0.035, 0.035, 0.045, 0.74],
+                        aa,
+                        false,
+                    );
+                    // Swallow background clicks while open so cards behind the blur are never clicked!
+                    if self.ai_modal_open {
+                        let _ = ui.interact(
+                            rect,
+                            egui::Id::new("ai_modal_shield"),
+                            Sense::click_and_drag(),
+                        );
+                    }
+                    if self.ai_modal_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        self.ai_modal_open = false;
+                        self.ai.delete_all_armed = false;
+                        if !self.ai.is_downloading() {
+                            self.dl_speed_hist.clear();
+                        }
+                    }
+                    let downloading = self.ai.is_downloading();
+                    if !downloading && self.ai.last_dl_error.is_some() {
+                        self.dl_speed_hist.clear();
+                    }
+                    let installed_all = self.ai.tier_pack_installed(self.ai.selected_tier);
+                    let has_any = self.ai.models_bytes + self.ai.cache_bytes > 0;
+                    let show_graph = downloading
+                        || (!self.dl_speed_hist.is_empty()
+                            && installed_all
+                            && self.ai.last_dl_error.is_none());
+                    let mw = if show_graph { 380.0 } else { 320.0 };
+                    let mh = if show_graph { 215.0 } else { 188.0 };
+                    let mr = Rect::from_center_size(rect.center(), Vec2::new(mw, mh));
+                    if self.ai_modal_open {
+                        ai_modal_box_rect = Some(mr);
+                    }
+
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(mr), |ui| {
+                        ui.set_opacity(aa);
+                        let now_s = ctx.input(|i| i.time);
+
+                        if !downloading && installed_all && !self.dl_speed_hist.is_empty() {
+                            self.dl_counter.tick(now_s, dt, Some(100.0));
+                        }
+
+                        if show_graph {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
+                            // Rolling Inter-Thin `<N>% complete` directly above the Area graph
+                            let (hdr_r, _) =
+                                ui.allocate_exact_size(Vec2::new(mw, 28.0), Sense::hover());
+                            let used_w = paint_inline_rolling_pct(
+                                ui.painter(),
+                                &self.dl_counter,
+                                hdr_r.min,
+                                24.0,
+                                aa,
+                            );
+                            ui.painter().text(
+                                Pos2::new(hdr_r.left() + used_w + 6.0, hdr_r.center().y),
+                                Align2::LEFT_CENTER,
+                                "% complete",
+                                FontId::new(22.0, egui::FontFamily::Name("thin".into())),
+                                Color32::from_rgba_unmultiplied(242, 241, 234, (255.0 * aa) as u8),
+                            );
+
+                            // Exact `Area` graph from Copy Graph.html floating cleanly on the blur
+                            let (g_r, _) =
+                                ui.allocate_exact_size(Vec2::new(mw, 110.0), Sense::hover());
+                            paint_copy_area_graph(
+                                ui.painter(),
+                                g_r,
+                                &self.dl_speed_hist,
+                                self.dl_graph_ym,
+                                aa,
+                            );
+
+                            ui.horizontal(|ui| {
+                                if downloading {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Minimize")
+                                                    .size(12.5)
+                                                    .color(Color32::from_gray(220)),
+                                            )
+                                            .frame(false)
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.ai_modal_open = false;
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Cancel")
+                                                        .size(12.5)
+                                                        .color(Color32::from_rgb(255, 115, 115)),
+                                                )
+                                                .frame(false)
+                                                .fill(Color32::TRANSPARENT),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.ai.cancel_all_downloads();
+                                            self.dl_speed_hist.clear();
+                                            self.ai_modal_open = false;
+                                        }
+                                    });
+                                } else {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Done")
+                                                    .size(12.5)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .frame(false)
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.dl_speed_hist.clear();
+                                        self.ai_modal_open = false;
+                                    }
+                                }
+                            });
+                        } else {
+                            // Clean floating centered typography (identical minimal feel to Clear Library!)
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(0.0, 12.0);
+                                ui.label(
+                                    egui::RichText::new("AI Auto Dubbing")
+                                        .font(FontId::new(
+                                            22.0,
+                                            egui::FontFamily::Name("thin".into()),
+                                        ))
+                                        .color(Color32::from_rgba_unmultiplied(
+                                            245,
+                                            244,
+                                            237,
+                                            (255.0 * aa) as u8,
+                                        )),
+                                );
+                                let sub = if installed_all {
+                                    "Installed and ready"
+                                } else {
+                                    "On-device voice cloning & subtitles"
+                                };
+                                ui.label(egui::RichText::new(sub).size(12.5).color(
+                                    Color32::from_rgba_unmultiplied(
+                                        165,
+                                        165,
+                                        160,
+                                        (255.0 * aa) as u8,
+                                    ),
+                                ));
+                                if let Some(err) = &self.ai.last_dl_error {
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(255, 130, 130)),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                if installed_all {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Check for Updates")
+                                                    .size(13.5)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .frame(false)
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.ai.refresh_disk_state();
+                                        let t = self.ai.selected_tier;
+                                        if self.ai.tier_pack_installed(t) {
+                                            self.ai_modal_open = false;
+                                            self.home_toast = Some((
+                                                "AI models are up to date".into(),
+                                                Instant::now(),
+                                            ));
+                                        } else {
+                                            self.dl_speed_hist.clear();
+                                            self.dl_counter.reset(now_s, 14.0);
+                                            self.ai.download_tier_pack(t);
+                                        }
+                                    }
+                                } else if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(if has_any {
+                                                "Update"
+                                            } else {
+                                                "Download"
+                                            })
+                                            .size(13.5)
+                                            .color(Color32::WHITE),
+                                        )
+                                        .frame(false)
+                                        .fill(Color32::TRANSPARENT),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.ai.last_dl_error = None;
+                                    self.dl_speed_hist.clear();
+                                    self.dl_graph_ym = 14.0;
+                                    self.dl_counter.reset(now_s, 14.0);
+                                    let t = self.ai.selected_tier;
+                                    self.ai.download_tier_pack(t);
+                                }
+
+                                if has_any {
+                                    let rem_lbl = if self.ai.delete_all_armed {
+                                        "Click again to remove"
+                                    } else {
+                                        "Remove"
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(rem_lbl)
+                                                    .size(12.5)
+                                                    .color(Color32::from_rgb(255, 110, 110)),
+                                            )
+                                            .frame(false)
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if self.ai.delete_all_armed {
+                                            self.ai.cancel_all_downloads();
+                                            self.ai.stop_pipeline();
+                                            ai::delete_all_models_and_cache();
+                                            self.ai.refresh_disk_state();
+                                            self.ai.delete_all_armed = false;
+                                            self.dl_speed_hist.clear();
+                                            self.ai_modal_open = false;
+                                            self.home_toast =
+                                                Some(("AI models removed".into(), Instant::now()));
+                                        } else {
+                                            self.ai.delete_all_armed = true;
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Close")
+                                                .size(12.0)
+                                                .color(Color32::from_gray(145)),
+                                        )
+                                        .frame(false)
+                                        .fill(Color32::TRANSPARENT),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.ai_modal_open = false;
+                                    self.ai.delete_all_armed = false;
+                                }
+                            });
+                        }
+                    });
+                }
+
+                // Minimal borderless background AI dubbing indicator on Home (bottom-left)
+                if self.ai.pipeline_rx.is_some()
+                    && self.clear_confirm_t < 0.05
+                    && self.ai_modal_t < 0.05
+                {
+                    let job_title = self.ai.active_job_title.as_deref().unwrap_or("Video");
+                    let short_t: String = if job_title.chars().count() > 28 {
+                        format!("{}…", job_title.chars().take(27).collect::<String>())
+                    } else {
+                        job_title.to_string()
+                    };
+                    let (done_c, tot_c) = self.ai.active_job_progress;
+                    let lang_s = self.ai.active_job_lang.as_deref().unwrap_or("");
+                    let lbl = if tot_c > 0 {
+                        format!("Dubbing {short_t} ({lang_s}) · {done_c}/{tot_c}")
+                    } else if !self.ai.pipeline_status.is_empty() {
+                        format!("{short_t} · {}", self.ai.pipeline_status)
+                    } else {
+                        format!("Dubbing {short_t} ({lang_s})…")
+                    };
+                    let bar_r = Rect::from_min_size(
+                        Pos2::new(rect.left() + 24.0, rect.bottom() - 34.0),
+                        Vec2::new((rect.width() * 0.65).min(460.0), 22.0),
+                    );
+                    let dub_fg = match self.bg_surface.solid {
+                        Some(c)
+                            if (0.299 * c.r() as f32
+                                + 0.587 * c.g() as f32
+                                + 0.114 * c.b() as f32)
+                                > 150.0 =>
+                        {
+                            Color32::from_gray(75)
+                        }
+                        _ => Color32::from_gray(185),
+                    };
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(bar_r), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui_twin_trace(ui, &self.blur, 5.5, dub_fg);
+                            ui.label(egui::RichText::new(lbl).size(11.5).color(dub_fg));
+                            if icon_btn(ui, Vec2::new(16.0, 16.0), draw_close_x_small)
+                                .on_hover_text("Stop background dubbing")
+                                .clicked()
+                            {
+                                self.ai.stop_pipeline();
+                            }
+                        });
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+
+                // Full-Window Frosted Clear Library Confirmation (smooth blur-in/out + 5s lock + click twice, zero gray boxes!)
+                if self.clear_confirm_t > 0.005 {
+                    let ca = smoothstep(self.clear_confirm_t);
+                    let rem = self
+                        .clear_confirm_since
+                        .map(|s| (5.0 - s.elapsed().as_secs_f32()).max(0.0))
+                        .unwrap_or(0.0);
+                    if self.clear_confirm_since.is_some() && rem > 0.0 {
+                        ctx.request_repaint();
+                    }
+                    paint_frosted(
+                        ui.painter(),
+                        &self.blur,
+                        rect,
+                        [0.04, 0.04, 0.05, 0.72],
+                        ca,
+                        false,
+                    );
+                    let interactive_cc = self.clear_confirm_since.is_some();
+                    let box_r = Rect::from_center_size(rect.center(), Vec2::new(340.0, 150.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(box_r), |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 12.0);
+                            ui.label(egui::RichText::new("Clear Library").size(18.0).color(
+                                Color32::from_rgba_unmultiplied(255, 255, 255, (ca * 255.0) as u8),
+                            ));
+                            ui.label(
+                                egui::RichText::new(
+                                    "Removes all saved folders and history from streamd.",
+                                )
+                                .size(12.5)
+                                .color(
+                                    Color32::from_rgba_unmultiplied(
+                                        170,
+                                        170,
+                                        170,
+                                        (ca * 255.0) as u8,
+                                    ),
+                                ),
+                            );
+                            let btn_lbl = if rem > 0.0 {
+                                format!("Wait {}s…", rem.ceil() as u32)
+                            } else if self.clear_confirm_clicks == 0 {
+                                "Click twice to confirm (1/2)".into()
+                            } else {
+                                "Click once more to clear (2/2)".into()
+                            };
+                            let col = if rem > 0.0 {
+                                Color32::from_rgba_unmultiplied(135, 135, 135, (ca * 255.0) as u8)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 110, 110, (ca * 255.0) as u8)
+                            };
+                            let confirm_resp = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(btn_lbl).size(13.5).color(col),
+                                )
+                                .frame(false)
+                                .fill(Color32::TRANSPARENT),
+                            );
+                            if interactive_cc && rem <= 0.0 {
+                                if confirm_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.clear_confirm_clicks += 1;
+                                    if self.clear_confirm_clicks >= 2 {
+                                        self.library.clear();
+                                        self.active_folder = None;
+                                        self.carousel_target = 0;
+                                        self.carousel_pos = 0.0;
+                                        self.thumb_requested.clear();
+                                        clear_all_cached_thumbs();
+                                        self.save_library();
+                                        self.clear_confirm_since = None;
+                                        self.clear_confirm_clicks = 0;
+                                    }
+                                }
+                            }
+                            let cancel_resp = ui.add(
+                                egui::Button::new(egui::RichText::new("Cancel").size(12.5).color(
+                                    Color32::from_rgba_unmultiplied(
+                                        170,
+                                        170,
+                                        170,
+                                        (ca * 255.0) as u8,
+                                    ),
+                                ))
+                                .frame(false)
+                                .fill(Color32::TRANSPARENT),
+                            );
+                            if interactive_cc
+                                && cancel_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                            {
+                                self.clear_confirm_since = None;
+                                self.clear_confirm_clicks = 0;
+                            }
+                        });
+                    });
+                }
             });
 
+        // Click anywhere outside the open card menu dismisses it immediately (smooth unblur!)
+        if let Some(mr) = menu_card_rect {
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if !mr.contains(pos) {
+                        self.card_menu_idx = None;
+                    }
+                }
+            }
+        }
+        // Click anywhere outside the open AI Models modal closes it smoothly!
+        if let Some(amr) = ai_modal_box_rect {
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if !amr.contains(pos) {
+                        self.ai_modal_open = false;
+                        self.ai.delete_all_armed = false;
+                        if !self.ai.is_downloading() {
+                            self.dl_speed_hist.clear();
+                        }
+                    }
+                }
+            }
+        }
+        // Click anywhere outside the open Settings panel (and outside gear icon) closes it!
+        if let Some(sr) = settings_panel_rect {
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let in_btn = settings_btn_rect.map_or(false, |br| br.contains(pos));
+                    if !sr.contains(pos) && !in_btn {
+                        self.settings_open = false;
+                        self.color_picker_target = None;
+                    }
+                }
+            }
+        }
+        if let Some(sri) = start_remove_idx {
+            self.removing_card = Some((sri, Instant::now()));
+            ctx.request_repaint();
+        }
+        if let Some(pin_item) = add_to_home_item {
+            if !self.library.iter().any(|x| x.source == pin_item.source) {
+                self.library.insert(0, pin_item);
+                // Inserting at index 0 shifts every existing top-level entry by +1; keep
+                // active_folder and carousel_target pointing at the same folder/card!
+                if let Some(fi) = &mut self.active_folder {
+                    *fi += 1;
+                }
+                if self.carousel_target > 0 {
+                    self.carousel_target += 1;
+                    self.carousel_pos += 1.0;
+                }
+                self.save_library();
+            }
+            self.home_toast = Some(("Added to Home Screen".into(), Instant::now()));
+            ctx.request_repaint();
+        }
+        if let Some(rp) = reveal_path_val {
+            reveal_in_os(&rp);
+        }
+        if let Some(ridx) = remove_idx {
+            let mut removed_src: Option<String> = None;
+            if let Some(fi) = in_folder {
+                let mut now_empty = false;
+                let mut new_len = 0;
+                if let Some(folder) = self.library.get_mut(fi) {
+                    if ridx < folder.children.len() {
+                        removed_src = Some(folder.children.remove(ridx).source);
+                        now_empty = folder.children.is_empty();
+                        new_len = folder.children.len();
+                    }
+                }
+                if now_empty {
+                    self.active_folder = None;
+                } else if new_len > 0 {
+                    if self.folder_carousel_target >= new_len {
+                        self.folder_carousel_target = new_len - 1;
+                        self.folder_carousel_pos = (self.folder_carousel_target as f32) + 0.9;
+                    } else {
+                        self.folder_carousel_pos = (self.folder_carousel_target as f32) - 0.9;
+                    }
+                }
+            } else if ridx > 0 && ridx - 1 < self.library.len() {
+                removed_src = Some(self.library.remove(ridx - 1).source);
+                if self.carousel_target > self.library.len() {
+                    self.carousel_target = self.library.len();
+                    self.carousel_pos = (self.carousel_target as f32) + 0.9;
+                } else if self.carousel_target > 0 {
+                    self.carousel_pos = (self.carousel_target as f32) - 0.9;
+                }
+            }
+            if let Some(src) = removed_src {
+                delete_cached_thumbs(&src);
+                if self.session_source == src {
+                    self.destroy_active_session();
+                }
+            }
+            self.save_library();
+        }
+        if pick_any_clicked {
+            if let Some(p) = pick_file_or_folder() {
+                if p.is_dir() {
+                    self.add_folder(p, ctx);
+                } else if is_photo_ext(&p) {
+                    self.open_photo_path(p, false, false, ctx);
+                } else {
+                    self.open_local_path(p, true);
+                }
+            }
+        }
         if let Some(nt) = new_target {
-            if in_folder.is_some() {
+            if in_search {
+                self.search_carousel_target = nt;
+            } else if in_folder.is_some() {
                 self.folder_carousel_target = nt;
             } else {
                 self.carousel_target = nt;
             }
         }
-        if pick_folder_clicked {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                self.add_folder(dir, ctx);
-            }
-        }
         if let Some(fi) = enter_folder_idx {
+            let saved_idx = self
+                .library
+                .get(fi)
+                .map(|f| f.last_idx.min(f.children.len().saturating_sub(1)))
+                .unwrap_or(0);
             self.active_folder = Some(fi);
-            self.folder_carousel_target = 0;
-            self.folder_carousel_pos = 0.0;
+            self.folder_carousel_target = saved_idx;
+            self.folder_carousel_pos = saved_idx as f32;
+            self.folder_entered_at = Instant::now();
+            self.card_menu_idx = None;
+            self.card_menu_visual_idx = None;
+            self.card_menu_t = 0.0;
         }
         if let Some((item, start_over, start_slideshow)) = open_item {
             match item.kind {
                 MediaKind::Photo => {
-                    self.open_photo_path(PathBuf::from(item.source), start_slideshow, ctx);
+                    self.open_photo_path(PathBuf::from(item.source), start_slideshow, false, ctx);
                 }
                 MediaKind::Video | MediaKind::Audio => {
                     if self.session.is_some() && self.session_source == item.source {
                         self.resume_warm_session(start_over);
                     } else {
-                        self.pending_resume_pos = if !start_over && item.position > 0.5 {
+                        self.pending_resume_pos = if !start_over && item.position > 0.1 {
                             Some(item.position)
                         } else {
                             None
@@ -3226,6 +7559,16 @@ impl StreamdApp {
             self.snap = mpv.poll_state();
             if !self.snap.media_title.is_empty() && self.title != self.snap.media_title {
                 self.title = self.snap.media_title.clone();
+                if let Some(item) = self
+                    .library
+                    .iter_mut()
+                    .find(|x| x.source == self.session_source)
+                {
+                    if item.name != self.title {
+                        item.name = self.title.clone();
+                        self.save_library();
+                    }
+                }
             }
             if let Some(pos) = self.pending_resume_pos {
                 if self.snap.duration > 0.0 {
@@ -3249,13 +7592,19 @@ impl StreamdApp {
                     }
                 }
                 if self.lyrics.is_empty() {
-                    let q = if !self.snap.media_artist.is_empty() {
-                        format!("{} {}", self.title, self.snap.media_artist)
-                    } else {
-                        self.title.clone()
-                    };
-                    self.lyrics_query = q.clone();
-                    self.start_lyrics_search(q);
+                    let clean_q = self
+                        .title
+                        .replace("(Full Song)", "")
+                        .replace("(Official Video)", "")
+                        .replace("(Official Audio)", "")
+                        .replace("(Lyrical)", "")
+                        .split(" - ")
+                        .next()
+                        .unwrap_or(&self.title)
+                        .trim()
+                        .to_string();
+                    self.lyrics_query = clean_q.clone();
+                    self.start_lyrics_search(clean_q);
                 }
             }
             // Automatically capture the 960px main poster frame (at ~15% into video) for side-peek cards!
@@ -3268,16 +7617,21 @@ impl StreamdApp {
                     };
                     if self.poster_requested_for.as_deref() != Some(src.as_str()) {
                         self.poster_requested_for = Some(src.clone());
-                        let needs_poster = self
-                            .library
-                            .iter()
-                            .find(|x| x.source == src)
-                            .map_or(false, |x| x.poster_thumb.is_none());
-                        if needs_poster {
-                            let poster_sec =
-                                ((self.snap.duration * 0.15).clamp(3.0, 120.0)).round() as u64;
-                            let lp = s.is_local.then(|| s.media_url.clone());
-                            self.spawn_card_thumb(src, s.id.clone(), lp, poster_sec, true, ctx);
+                        if !s.is_local && engine::extract_youtube_id(&src).is_some() {
+                            // Always fetch the official HD YouTube cover thumbnail!
+                            self.spawn_youtube_poster(src, ctx);
+                        } else {
+                            let needs_poster = self
+                                .library
+                                .iter()
+                                .find(|x| x.source == src)
+                                .map_or(false, |x| x.poster_thumb.is_none());
+                            if needs_poster {
+                                let poster_sec =
+                                    ((self.snap.duration * 0.15).clamp(3.0, 120.0)).round() as u64;
+                                let lp = s.is_local.then(|| s.media_url.clone());
+                                self.spawn_card_thumb(src, s.id.clone(), lp, poster_sec, true, ctx);
+                            }
                         }
                     }
                 }
@@ -3400,14 +7754,66 @@ impl StreamdApp {
             }
         }
 
-        let want_chrome = self.snap.paused
-            || self.opts_open
-            || self.studio_tab.is_some()
-            || self.last_mouse_move.elapsed() < Duration::from_millis(2400);
+        let now_s = ctx.input(|i| i.time);
+        if self.dub_finishing && self.dub_counter.is_finish_complete(now_s, 0.35) {
+            self.dub_finishing = false;
+            self.dub_waiting_pause = false;
+            if let Some(m) = &self.mpv {
+                m.set_paused(false);
+            }
+        }
+        let dub_overlay_active =
+            self.dub_waiting_pause || self.dub_finishing || self.dub_failed.is_some();
+
+        let want_chrome = !dub_overlay_active
+            && self.dub_overlay_t < 0.05
+            && self.load_overlay_t < 0.05
+            && (self.snap.paused
+                || self.opts_open
+                || self.studio_tab.is_some()
+                || self.last_mouse_move.elapsed() < Duration::from_millis(2400));
         let chrome_target = if want_chrome { 1.0 } else { 0.0 };
         self.chrome_t += (chrome_target - self.chrome_t) * (dt * 11.0).min(1.0);
 
-        if self.snap.paused && !self.opts_open && self.studio_tab.is_none() {
+        let dub_ov_target = if dub_overlay_active { 1.0 } else { 0.0 };
+        if dub_ov_target > self.dub_overlay_t {
+            self.dub_overlay_t = (self.dub_overlay_t + dt / 0.68).min(1.0);
+        } else if dub_ov_target < self.dub_overlay_t {
+            self.dub_overlay_t = (self.dub_overlay_t - dt / 0.60).max(0.0);
+        }
+        if self.dub_waiting_pause || self.dub_finishing {
+            let (s_lo, s_hi) = ai_stage_progress_bounds(&self.ai.pipeline_status);
+            self.dub_counter.tick_staged(now_s, dt, s_lo, s_hi);
+        }
+
+        // Smooth slow blur-in (680ms) and blur-out (600ms) for initial video loading!
+        let want_load_blur = !self.closing_morph
+            && self.pending_close_since.is_none()
+            && self.expand_t >= 0.99
+            && (self.snap.duration <= 0.0 || self.pending_resume_pos.is_some())
+            && self.morph_start.elapsed().as_secs_f32() > 0.25;
+        let load_ov_target = if want_load_blur { 1.0 } else { 0.0 };
+        if load_ov_target > self.load_overlay_t {
+            self.load_overlay_t = (self.load_overlay_t + dt / 0.68).min(1.0);
+        } else if load_ov_target < self.load_overlay_t {
+            self.load_overlay_t = (self.load_overlay_t - dt / 0.60).max(0.0);
+        }
+        if want_load_blur {
+            if self.load_counter.started_at <= 0.0 {
+                self.load_counter.reset(now_s, 6.0);
+            }
+            self.load_counter.tick(now_s, dt, None);
+        } else if self.load_overlay_t > 0.005 {
+            self.load_counter.trigger_finish(now_s);
+            self.load_counter.tick(now_s, dt, None);
+        }
+
+        if self.snap.paused
+            && !self.opts_open
+            && self.studio_tab.is_none()
+            && !dub_overlay_active
+            && self.dub_overlay_t < 0.05
+        {
             if self.pause_since.is_none() {
                 self.pause_since = Some(Instant::now());
             }
@@ -3445,14 +7851,20 @@ impl StreamdApp {
 
         if (self.chrome_t - chrome_target).abs() > 0.003
             || (self.pause_t - pause_target).abs() > 0.003
+            || (self.dub_overlay_t - dub_ov_target).abs() > 0.003
+            || (self.load_overlay_t - load_ov_target).abs() > 0.003
             || (self.opts_t - opts_target).abs() > 0.003
             || (self.studio_t - studio_target).abs() > 0.003
             || (self.tab_slide_x - tab_target).abs() > 0.003
+            || self.dub_waiting_pause
+            || self.load_overlay_t > 0.005
         {
             ctx.request_repaint();
         }
 
         let mut want_fs_toggle = false;
+        let mut want_mini_toggle = false;
+        let mut want_start_drag = false;
 
         let exp = self.expand_t;
         let bg_v = (14.0 * (1.0 - exp)) as u8;
@@ -3469,203 +7881,14 @@ impl StreamdApp {
                 let cy = full_rect.center().y - 34.0;
                 let card_box = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(card_w, card_h));
 
-                // Draw the EXACT Cover Flow side cards (with full Input bar, titles, progress bars & floor reflections!)
-                // fading smoothly behind the morphing center card so there is ZERO pop when switching to draw_home!
-                let side_vis = (1.0 - exp).clamp(0.0, 1.0);
-                if side_vis > 0.01 {
-                    const BG_COL: Color32 = Color32::from_rgb(14, 14, 15);
-                    const PAPER: Color32 = Color32::from_rgb(232, 232, 227);
-                    const DARK: Color32 = Color32::from_rgb(37, 37, 40);
-                    let total_cards = 1 + self.library.len();
-                    let mut s_order: Vec<usize> = (0..total_cards)
-                        .filter(|&i| i != self.carousel_target)
-                        .collect();
-                    s_order.sort_by(|&a, &b| {
-                        let da = (a as f32 - self.carousel_pos).abs();
-                        let db = (b as f32 - self.carousel_pos).abs();
-                        db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-
-                    for idx in s_order {
-                        let d = idx as f32 - self.carousel_pos;
-                        if d.abs() > 2.6 {
-                            continue;
-                        }
-                        let ad = d.abs();
-                        let w = if ad <= 1.0 {
-                            400.0 + (288.0 - 400.0) * ad
-                        } else {
-                            (288.0 + (220.0 - 288.0) * (ad - 1.0).min(1.0)).max(180.0)
-                        } * scale;
-                        let h = w * 9.0 / 16.0;
-                        let sign = if d >= 0.0 { 1.0 } else { -1.0 };
-                        let x_off = if ad <= 1.0 {
-                            sign * ad * 300.0 * scale
-                        } else {
-                            sign * (300.0 + (ad - 1.0) * 190.0) * scale
-                        };
-                        let dim = if ad <= 1.0 {
-                            ad * 0.45
-                        } else {
-                            (0.45 + (ad - 1.0) * 0.25).min(0.78)
-                        };
-                        let sr = Rect::from_center_size(Pos2::new(cx + x_off, cy), Vec2::new(w, h));
-                        let vis_a = (side_vis * 255.0) as u8;
-
-                        // Soft floor reflection matching draw_home identically
-                        let ref_h = (sr.height() * 0.44).min(104.0 * scale);
-                        let rr = Rect::from_min_size(
-                            Pos2::new(sr.left(), sr.bottom() + 2.0),
-                            Vec2::new(sr.width(), ref_h),
-                        );
-                        if idx == 0 {
-                            let mid_y = rr.top() + ref_h * 0.45;
-                            let top_a = ((1.0 - dim) * 58.0 * side_vis) as u8;
-                            let mid_a = ((1.0 - dim) * 14.0 * side_vis) as u8;
-                            paint_fade_v(
-                                ui.painter(),
-                                Rect::from_min_max(rr.min, Pos2::new(rr.right(), mid_y)),
-                                Color32::from_rgba_unmultiplied(
-                                    PAPER.r(),
-                                    PAPER.g(),
-                                    PAPER.b(),
-                                    top_a,
-                                ),
-                                Color32::from_rgba_unmultiplied(
-                                    PAPER.r(),
-                                    PAPER.g(),
-                                    PAPER.b(),
-                                    mid_a,
-                                ),
-                            );
-                            paint_fade_v(
-                                ui.painter(),
-                                Rect::from_min_max(Pos2::new(rr.left(), mid_y), rr.max),
-                                Color32::from_rgba_unmultiplied(
-                                    PAPER.r(),
-                                    PAPER.g(),
-                                    PAPER.b(),
-                                    mid_a,
-                                ),
-                                Color32::TRANSPARENT,
-                            );
-
-                            // Full Card 0 with white input bar & dark '+'/'▶' button!
-                            ui.painter().rect_filled(
-                                sr,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(
-                                    PAPER.r(),
-                                    PAPER.g(),
-                                    PAPER.b(),
-                                    vis_a,
-                                ),
-                            );
-                            let pad_x = sr.width() * 0.07;
-                            let bar_h = (46.0 * (sr.width() / (400.0 * scale))).clamp(28.0, 50.0);
-                            let bar_r = Rect::from_min_size(
-                                Pos2::new(sr.left() + pad_x, sr.center().y - bar_h * 0.5),
-                                Vec2::new(sr.width() - pad_x * 2.0, bar_h),
-                            );
-                            ui.painter().rect_filled(
-                                bar_r,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, vis_a),
-                            );
-                            let act_r = Rect::from_min_size(
-                                Pos2::new(bar_r.right() - bar_h, bar_r.top()),
-                                Vec2::new(bar_h, bar_h),
-                            );
-                            ui.painter().rect_filled(
-                                act_r,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(
-                                    BG_COL.r(),
-                                    BG_COL.g(),
-                                    BG_COL.b(),
-                                    vis_a,
-                                ),
-                            );
-                            ui.painter().text(
-                                Pos2::new(bar_r.left() + 12.0, bar_r.center().y),
-                                Align2::LEFT_CENTER,
-                                "Paste a link or open a file",
-                                FontId::proportional(
-                                    (13.0 * (sr.width() / (400.0 * scale))).max(10.0),
-                                ),
-                                Color32::from_rgba_unmultiplied(85, 85, 79, vis_a),
-                            );
-                        } else {
-                            let item = &self.library[idx - 1];
-                            let tex_opt = item.poster_thumb.as_ref().or(item.resume_thumb.as_ref());
-                            if let Some(tex) = tex_opt {
-                                let fit_sr = fit_aspect_rect(sr, tex.aspect_ratio());
-                                let fit_rr = Rect::from_min_size(
-                                    Pos2::new(fit_sr.left(), sr.bottom() + 2.0),
-                                    Vec2::new(fit_sr.width(), ref_h),
-                                );
-                                let tint_a = ((1.0 - dim) * 120.0 * side_vis) as u8;
-                                ui.painter().image(
-                                    tex.id(),
-                                    fit_rr,
-                                    Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.58)),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, tint_a),
-                                );
-                                let mid_y = rr.top() + ref_h * 0.42;
-                                paint_fade_v(
-                                    ui.painter(),
-                                    Rect::from_min_max(rr.min, Pos2::new(rr.right(), mid_y)),
-                                    Color32::from_rgba_unmultiplied(14, 14, 15, 115),
-                                    Color32::from_rgba_unmultiplied(14, 14, 15, 228),
-                                );
-                                paint_fade_v(
-                                    ui.painter(),
-                                    Rect::from_min_max(Pos2::new(rr.left(), mid_y), rr.max),
-                                    Color32::from_rgba_unmultiplied(14, 14, 15, 228),
-                                    BG_COL,
-                                );
-                                ui.painter().rect_filled(
-                                    sr,
-                                    CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, vis_a),
-                                );
-                                ui.painter().image(
-                                    tex.id(),
-                                    fit_sr,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, vis_a),
-                                );
-                            } else {
-                                ui.painter().rect_filled(
-                                    sr,
-                                    CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(
-                                        DARK.r(),
-                                        DARK.g(),
-                                        DARK.b(),
-                                        vis_a,
-                                    ),
-                                );
-                            }
-                            let fs = (13.5 * (sr.width() / (400.0 * scale))).clamp(10.5, 14.5);
-                            let short_name: String = item.name.chars().take(28).collect();
-                            ui.painter().text(
-                                Pos2::new(sr.left() + 12.0, sr.bottom() - 16.0),
-                                Align2::LEFT_CENTER,
-                                short_name,
-                                FontId::proportional(fs),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, vis_a),
-                            );
-                        }
-
-                        // Distance dim overlay matching draw_home identically
-                        let dim_a = ((dim * side_vis + (1.0 - side_vis)) * 255.0).min(255.0) as u8;
-                        ui.painter().rect_filled(
-                            sr,
-                            CornerRadius::ZERO,
-                            Color32::from_rgba_unmultiplied(14, 14, 15, dim_a),
-                        );
-                    }
+                // Keep the REAL Cover Flow stage rendered behind the morphing video with a smooth veil!
+                if exp < 0.99 {
+                    self.paint_home_stage(ctx, ui, false);
+                    ui.painter().rect_filled(
+                        full_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, (exp * 255.0) as u8),
+                    );
                 }
 
                 let aspect = if let Some(tex) = &self.morph_tex {
@@ -3866,22 +8089,8 @@ impl StreamdApp {
                         });
                     }
                 } else {
-                    // Clean shrinking card during close morph (center reflection & Start Over fade in
-                    // smoothly right after the card lands in draw_home — zero sudden shadow pop!)
-                    let outer_rect = Rect::from_min_max(
-                        Pos2::new(
-                            card_box.left() + (full_rect.left() - card_box.left()) * exp,
-                            card_box.top() + (full_rect.top() - card_box.top()) * exp,
-                        ),
-                        Pos2::new(
-                            card_box.right() + (full_rect.right() - card_box.right()) * exp,
-                            card_box.bottom() + (full_rect.bottom() - card_box.bottom()) * exp,
-                        ),
-                    );
+                    // Morph video_rect directly with ZERO outer black side/top/bottom bars!
                     let card_chrome_a = (1.0 - exp).powi(2).clamp(0.0, 1.0);
-
-                    ui.painter()
-                        .rect_filled(outer_rect, CornerRadius::ZERO, Color32::BLACK);
                     if let Some(tex) = &self.morph_tex {
                         ui.painter().image(
                             tex.id(),
@@ -3889,14 +8098,20 @@ impl StreamdApp {
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
+                    } else {
+                        ui.painter().rect_filled(
+                            video_rect,
+                            CornerRadius::ZERO,
+                            Color32::from_rgb(24, 24, 26),
+                        );
                     }
 
                     if card_chrome_a > 0.02 {
                         let ca = (255.0 * card_chrome_a) as u8;
-                        let fs = (13.5 * (outer_rect.width() / (400.0 * scale))).clamp(10.5, 14.5);
+                        let fs = (13.5 * (video_rect.width() / (400.0 * scale))).clamp(10.5, 14.5);
                         let short_name: String = self.title.chars().take(28).collect();
                         ui.painter().text(
-                            Pos2::new(outer_rect.left() + 12.0, outer_rect.bottom() - 16.0),
+                            Pos2::new(video_rect.left() + 12.0, video_rect.bottom() - 16.0),
                             Align2::LEFT_CENTER,
                             short_name,
                             FontId::proportional(fs),
@@ -3904,7 +8119,7 @@ impl StreamdApp {
                         );
                         if self.snap.duration > 0.0 {
                             ui.painter().text(
-                                Pos2::new(outer_rect.right() - 12.0, outer_rect.bottom() - 16.0),
+                                Pos2::new(video_rect.right() - 12.0, video_rect.bottom() - 16.0),
                                 Align2::RIGHT_CENTER,
                                 format!(
                                     "{} / {}",
@@ -3920,8 +8135,8 @@ impl StreamdApp {
                                 ),
                             );
                             let pg_r = Rect::from_min_size(
-                                Pos2::new(outer_rect.left(), outer_rect.bottom() - 2.5),
-                                Vec2::new(outer_rect.width(), 2.5),
+                                Pos2::new(video_rect.left(), video_rect.bottom() - 2.5),
+                                Vec2::new(video_rect.width(), 2.5),
                             );
                             ui.painter().rect_filled(
                                 pg_r,
@@ -3944,12 +8159,243 @@ impl StreamdApp {
                     }
                 }
 
-                // Skip all player chrome, pause blur, HUD, and overlays until mpv is actually ready
+                // Skip full player chrome, pause blur, HUD, and overlays until mpv is actually ready
                 // (also hide chrome while waiting ~20ms for exact close-frame capture!)
                 if !mpv_ready || self.pending_close_since.is_some() {
+                    // Never trap the user on a black loading/failed screen: keep Back accessible
+                    // and surface download errors or live loading status once expanded!
+                    if exp >= 0.99 && !self.closing_morph && self.pending_close_since.is_none() {
+                        let back_r = Rect::from_min_size(
+                            Pos2::new(full_rect.left() + 20.0, full_rect.top() + 18.0),
+                            Vec2::new(34.0, 34.0),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(back_r), |ui| {
+                            if icon_btn(ui, Vec2::new(34.0, 34.0), draw_back).clicked() {
+                                self.begin_close_morph(ctx);
+                            }
+                        });
+                        let err_opt = self
+                            .session
+                            .as_ref()
+                            .and_then(|s| self.engine.status(&s.id))
+                            .and_then(|st| st.error);
+                        if let Some(err) = err_opt {
+                            ui.painter().text(
+                                full_rect.center(),
+                                Align2::CENTER_CENTER,
+                                err,
+                                FontId::proportional(14.0),
+                                Color32::from_gray(215),
+                            );
+                        } else if self.load_overlay_t > 0.005 {
+                            let la = smoothstep(self.load_overlay_t);
+                            paint_frosted(
+                                ui.painter(),
+                                &self.blur,
+                                full_rect,
+                                [0.035, 0.035, 0.045, 0.62],
+                                la,
+                                false,
+                            );
+                            let lt = ctx.input(|i| i.time);
+                            self.load_counter.paint(
+                                ui.painter(),
+                                &self.blur,
+                                full_rect.center(),
+                                42.0,
+                                lt,
+                                la,
+                            );
+                            ctx.request_repaint();
+                        }
+                    }
                     return;
                 }
 
+                // Start the 280ms video fade-in the exact frame mpv becomes ready (never wasted during decode!)
+                if mpv_ready && self.pending_video_fade {
+                    self.pending_video_fade = false;
+                    self.video_fade_in = Instant::now();
+                }
+
+                // Smooth 280ms fade-in when switching Video <-> Video / Photo -> Video
+                let vfade_el = self.video_fade_in.elapsed().as_secs_f32();
+                if vfade_el < 0.28 {
+                    let fa = (1.0 - smoothstep((vfade_el / 0.28).clamp(0.0, 1.0))) * 255.0;
+                    ui.painter().rect_filled(
+                        full_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, fa as u8),
+                    );
+                    ctx.request_repaint();
+                }
+
+                // Compact Floating Always-on-Top Mini Player UI (cross-platform macOS/Windows/Linux!)
+                if self.mini_player {
+                    let drag_r = Rect::from_min_max(
+                        full_rect.min,
+                        Pos2::new(full_rect.right(), full_rect.bottom() - 16.0),
+                    );
+                    let drag_resp =
+                        ui.interact(drag_r, egui::Id::new("mini_drag"), Sense::click_and_drag());
+                    if drag_resp.drag_started() {
+                        want_start_drag = true;
+                    } else if drag_resp.double_clicked() {
+                        want_mini_toggle = true;
+                    } else if drag_resp.clicked() {
+                        if let Some(mpv) = &self.mpv {
+                            mpv.toggle_pause();
+                        }
+                    }
+
+                    let hovering_mini = ctx.input(|i| i.pointer.hover_pos().is_some());
+                    if hovering_mini || self.snap.paused {
+                        paint_fade_v(
+                            ui.painter(),
+                            Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 44.0)),
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                            Color32::TRANSPARENT,
+                        );
+                        let top_btns = Rect::from_min_size(
+                            Pos2::new(full_rect.right() - 68.0, full_rect.top() + 6.0),
+                            Vec2::new(62.0, 28.0),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(top_btns), |ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                if icon_btn(ui, Vec2::new(26.0, 26.0), draw_close_x_small)
+                                    .on_hover_text("Back to Home")
+                                    .clicked()
+                                {
+                                    self.begin_close_morph(ctx);
+                                }
+                                if icon_btn(ui, Vec2::new(26.0, 26.0), |p, r, c| {
+                                    draw_pip(p, r, c, true);
+                                })
+                                .on_hover_text("Exit Mini Player (P)")
+                                .clicked()
+                                {
+                                    want_mini_toggle = true;
+                                }
+                            });
+                        });
+                        if self.snap.paused {
+                            draw_play(
+                                ui.painter(),
+                                full_rect,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                            );
+                        }
+                        // Bottom hover transport strip: [Prev] [Play/Pause] [Next]
+                        let playable_count = self
+                            .library
+                            .iter()
+                            .filter(|x| x.kind != MediaKind::Folder)
+                            .count();
+                        let can_step = self.has_media_queue() || playable_count > 1;
+                        paint_fade_v(
+                            ui.painter(),
+                            Rect::from_min_size(
+                                Pos2::new(full_rect.left(), full_rect.bottom() - 48.0),
+                                Vec2::new(full_rect.width(), 45.0),
+                            ),
+                            Color32::TRANSPARENT,
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+                        );
+                        let ctrl_w = 104.0;
+                        let ctrl_r = Rect::from_center_size(
+                            Pos2::new(full_rect.center().x, full_rect.bottom() - 24.0),
+                            Vec2::new(ctrl_w, 28.0),
+                        );
+                        let mut mini_step: isize = 0;
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl_r), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
+                                if icon_btn(ui, Vec2::new(26.0, 26.0), |p, r, c| {
+                                    let col = if can_step {
+                                        c
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 65)
+                                    };
+                                    draw_prev(p, r, col);
+                                })
+                                .on_hover_text("Previous")
+                                .clicked()
+                                    && can_step
+                                {
+                                    mini_step = -1;
+                                }
+                                if icon_btn(ui, Vec2::new(28.0, 26.0), |p, r, c| {
+                                    if self.snap.paused {
+                                        draw_play(p, r, c);
+                                    } else {
+                                        draw_pause(p, r, c);
+                                    }
+                                })
+                                .clicked()
+                                {
+                                    if let Some(mpv) = &self.mpv {
+                                        mpv.toggle_pause();
+                                    }
+                                }
+                                if icon_btn(ui, Vec2::new(26.0, 26.0), |p, r, c| {
+                                    let col = if can_step {
+                                        c
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 65)
+                                    };
+                                    draw_next(p, r, col);
+                                })
+                                .on_hover_text("Next")
+                                .clicked()
+                                    && can_step
+                                {
+                                    mini_step = 1;
+                                }
+                            });
+                        });
+                        if mini_step != 0 {
+                            self.step_media_queue(mini_step, false, ctx);
+                        }
+                    }
+
+                    // Slim bottom hairline seekbar on Mini Player
+                    let sb_r = Rect::from_min_size(
+                        Pos2::new(full_rect.left(), full_rect.bottom() - 14.0),
+                        Vec2::new(full_rect.width(), 14.0),
+                    );
+                    let sb_resp =
+                        ui.interact(sb_r, egui::Id::new("mini_seek"), Sense::click_and_drag());
+                    let rail = Rect::from_min_size(
+                        Pos2::new(full_rect.left(), full_rect.bottom() - 3.0),
+                        Vec2::new(full_rect.width(), 3.0),
+                    );
+                    ui.painter().rect_filled(
+                        rail,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+                    );
+                    if self.snap.duration > 0.0 {
+                        let pct = (self.snap.position / self.snap.duration).clamp(0.0, 1.0) as f32;
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(rail.min, Vec2::new(rail.width() * pct, 3.0)),
+                            CornerRadius::ZERO,
+                            Color32::WHITE,
+                        );
+                        if (sb_resp.clicked() || sb_resp.dragged())
+                            && sb_resp.interact_pointer_pos().is_some()
+                        {
+                            let px = sb_resp.interact_pointer_pos().unwrap().x;
+                            let f = ((px - rail.left()) / rail.width().max(1.0)).clamp(0.0, 1.0);
+                            if let Some(mpv) = &self.mpv {
+                                mpv.seek_absolute(self.snap.duration * f as f64);
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                let blur_blocking = self.dub_overlay_t > 0.05 || self.load_overlay_t > 0.05;
                 let right_cut = if self.studio_tab.is_some() {
                     360.0
                 } else {
@@ -3959,16 +8405,19 @@ impl StreamdApp {
                     Pos2::new(full_rect.left(), full_rect.top() + 64.0),
                     Pos2::new(full_rect.right() - right_cut, full_rect.bottom() - 96.0),
                 );
-                let bg_resp = ui.interact(center_rect, egui::Id::new("video_bg"), Sense::click());
-                if bg_resp.double_clicked() {
-                    want_fs_toggle = true;
-                } else if bg_resp.clicked() {
-                    if self.studio_tab.is_some() {
-                        self.studio_tab = None;
-                    } else if self.opts_open {
-                        self.opts_open = false;
-                    } else if let Some(mpv) = &self.mpv {
-                        mpv.toggle_pause();
+                if !blur_blocking {
+                    let bg_resp =
+                        ui.interact(center_rect, egui::Id::new("video_bg"), Sense::click());
+                    if bg_resp.double_clicked() {
+                        want_fs_toggle = true;
+                    } else if bg_resp.clicked() {
+                        if self.studio_tab.is_some() {
+                            self.studio_tab = None;
+                        } else if self.opts_open {
+                            self.opts_open = false;
+                        } else if let Some(mpv) = &self.mpv {
+                            mpv.toggle_pause();
+                        }
                     }
                 }
 
@@ -4163,6 +8612,23 @@ impl StreamdApp {
                         CornerRadius::ZERO,
                         Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * ce) as u8),
                     );
+                    // Crisp chapter boundary ticks on the seekbar (YouTube & MKV/MP4 chapters!)
+                    if self.snap.duration > 0.0 && !self.snap.chapters.is_empty() {
+                        for ch in &self.snap.chapters {
+                            if ch.time > 0.5 && ch.time < self.snap.duration - 0.5 {
+                                let frac = (ch.time / self.snap.duration) as f32;
+                                let tx = rail_rect.left() + rail_rect.width() * frac;
+                                sp.rect_filled(
+                                    Rect::from_center_size(
+                                        Pos2::new(tx, rail_rect.center().y),
+                                        Vec2::new(2.0, rail_h + 4.0),
+                                    ),
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(14, 14, 15, (220.0 * ce) as u8),
+                                );
+                            }
+                        }
+                    }
 
                     if (scrub_resp.clicked() || scrub_resp.dragged()) && self.snap.duration > 0.0 {
                         if let Some(pos) = scrub_resp.interact_pointer_pos() {
@@ -4185,91 +8651,133 @@ impl StreamdApp {
                         if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
                             let p_norm =
                                 ((pos.x - scrub_rect.left()) / scrub_rect.width()).clamp(0.0, 1.0);
-                            let target_x = pos
-                                .x
-                                .clamp(scrub_rect.left() + 92.0, scrub_rect.right() - 92.0);
-                            if self.hover_x_smooth <= 1.0 {
-                                self.hover_x_smooth = target_x;
-                            } else {
-                                self.hover_x_smooth +=
-                                    (target_x - self.hover_x_smooth) * (dt * 24.0).min(1.0);
-                            }
                             let hover_sec = self.snap.duration * p_norm as f64;
-                            let bucket = ((hover_sec / 5.0).round() as u64) * 5;
-                            self.request_thumb(bucket, ctx);
+                            if self.is_audio_session {
+                                let px = pos
+                                    .x
+                                    .clamp(scrub_rect.left() + 26.0, scrub_rect.right() - 26.0);
+                                sp.text(
+                                    Pos2::new(px, scrub_y - 18.0),
+                                    Align2::CENTER_CENTER,
+                                    fmt_time_precise(hover_sec, self.snap.duration),
+                                    FontId::proportional(12.0),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                                );
+                            } else {
+                                let target_x = pos
+                                    .x
+                                    .clamp(scrub_rect.left() + 92.0, scrub_rect.right() - 92.0);
+                                if self.hover_x_smooth <= 1.0 {
+                                    self.hover_x_smooth = target_x;
+                                } else {
+                                    self.hover_x_smooth +=
+                                        (target_x - self.hover_x_smooth) * (dt * 24.0).min(1.0);
+                                }
+                                let bucket = ((hover_sec / 5.0).round() as u64) * 5;
+                                self.request_thumb(bucket, ctx);
 
-                            if self.hover_t > 0.02 {
-                                let ha = smoothstep(self.hover_t);
-                                // Dynamic aspect-accurate hover preview (portrait stays portrait, landscape stays landscape!)
-                                let preview_aspect = if let Some((_, tex)) = &self.active_thumb {
-                                    tex.aspect_ratio()
-                                } else if self.snap.width > 0 && self.snap.height > 0 {
-                                    self.snap.width as f32 / self.snap.height as f32
-                                } else {
-                                    16.0 / 9.0
-                                };
-                                let (img_w, img_h) = if preview_aspect >= 1.0 {
-                                    let w = 184.0_f32;
-                                    (w, (w / preview_aspect).clamp(64.0, 150.0))
-                                } else {
-                                    let h = 156.0_f32;
-                                    ((h * preview_aspect).clamp(64.0, 156.0), h)
-                                };
-                                let pw = img_w + 6.0;
-                                let ph = img_h + 6.0;
-                                let half_w = pw * 0.5;
-                                let px = self
-                                    .hover_x_smooth
-                                    .clamp(scrub_rect.left() + half_w, scrub_rect.right() - half_w);
-                                let box_r = Rect::from_min_size(
-                                    Pos2::new(px - half_w, scrub_y - ph - 32.0),
-                                    Vec2::new(pw, ph + 20.0),
-                                );
-                                sp.rect_filled(
-                                    box_r,
-                                    CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, (195.0 * ha) as u8),
-                                );
-                                let img_r = Rect::from_min_size(
-                                    box_r.min + Vec2::new(3.0, 3.0),
-                                    Vec2::new(img_w, img_h),
-                                );
-                                if let Some((_, tex)) = &self.active_thumb {
-                                    sp.image(
-                                        tex.id(),
-                                        img_r,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::from_rgba_unmultiplied(
-                                            255,
-                                            255,
-                                            255,
-                                            (255.0 * ha) as u8,
-                                        ),
+                                if self.hover_t > 0.02 {
+                                    let ha = smoothstep(self.hover_t);
+                                    let preview_aspect = if let Some((_, tex)) = &self.active_thumb
+                                    {
+                                        tex.aspect_ratio()
+                                    } else if self.snap.width > 0 && self.snap.height > 0 {
+                                        self.snap.width as f32 / self.snap.height as f32
+                                    } else {
+                                        16.0 / 9.0
+                                    };
+                                    let (img_w, img_h) = if preview_aspect >= 1.0 {
+                                        let w = 184.0_f32;
+                                        (w, (w / preview_aspect).clamp(64.0, 150.0))
+                                    } else {
+                                        let h = 156.0_f32;
+                                        ((h * preview_aspect).clamp(64.0, 156.0), h)
+                                    };
+                                    let pw = img_w + 6.0;
+                                    let ph = img_h + 6.0;
+                                    let half_w = pw * 0.5;
+                                    let px = self.hover_x_smooth.clamp(
+                                        scrub_rect.left() + half_w,
+                                        scrub_rect.right() - half_w,
                                     );
-                                } else {
+                                    let box_r = Rect::from_min_size(
+                                        Pos2::new(px - half_w, scrub_y - ph - 32.0),
+                                        Vec2::new(pw, ph + 20.0),
+                                    );
                                     sp.rect_filled(
-                                        img_r,
+                                        box_r,
                                         CornerRadius::ZERO,
                                         Color32::from_rgba_unmultiplied(
+                                            0,
+                                            0,
+                                            0,
+                                            (195.0 * ha) as u8,
+                                        ),
+                                    );
+                                    let img_r = Rect::from_min_size(
+                                        box_r.min + Vec2::new(3.0, 3.0),
+                                        Vec2::new(img_w, img_h),
+                                    );
+                                    if let Some((_, tex)) = &self.active_thumb {
+                                        sp.image(
+                                            tex.id(),
+                                            img_r,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::from_rgba_unmultiplied(
+                                                255,
+                                                255,
+                                                255,
+                                                (255.0 * ha) as u8,
+                                            ),
+                                        );
+                                    } else {
+                                        sp.rect_filled(
+                                            img_r,
+                                            CornerRadius::ZERO,
+                                            Color32::from_rgba_unmultiplied(
+                                                255,
+                                                255,
+                                                255,
+                                                (14.0 * ha) as u8,
+                                            ),
+                                        );
+                                    }
+                                    let ch_lbl = self
+                                        .snap
+                                        .chapters
+                                        .iter()
+                                        .rev()
+                                        .find(|c| c.time <= hover_sec + 0.25)
+                                        .map(|c| c.title.trim())
+                                        .filter(|t| !t.is_empty());
+                                    if let Some(ch_title) = ch_lbl {
+                                        let short_ch: String = ch_title.chars().take(26).collect();
+                                        sp.text(
+                                            Pos2::new(box_r.center().x, box_r.bottom() - 24.0),
+                                            Align2::CENTER_CENTER,
+                                            short_ch,
+                                            FontId::proportional(11.0),
+                                            Color32::from_rgba_unmultiplied(
+                                                235,
+                                                235,
+                                                232,
+                                                (225.0 * ha) as u8,
+                                            ),
+                                        );
+                                    }
+                                    sp.text(
+                                        Pos2::new(box_r.center().x, box_r.bottom() - 10.0),
+                                        Align2::CENTER_CENTER,
+                                        fmt_time(hover_sec),
+                                        FontId::proportional(11.5),
+                                        Color32::from_rgba_unmultiplied(
                                             255,
                                             255,
                                             255,
-                                            (14.0 * ha) as u8,
+                                            (220.0 * ha) as u8,
                                         ),
                                     );
                                 }
-                                sp.text(
-                                    Pos2::new(box_r.center().x, box_r.bottom() - 10.0),
-                                    Align2::CENTER_CENTER,
-                                    fmt_time(hover_sec),
-                                    FontId::proportional(11.5),
-                                    Color32::from_rgba_unmultiplied(
-                                        255,
-                                        255,
-                                        255,
-                                        (220.0 * ha) as u8,
-                                    ),
-                                );
                             }
                         }
                     } else if self.last_thumb_bucket >= 0 {
@@ -4291,17 +8799,17 @@ impl StreamdApp {
                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
                             let mpv = self.mpv.clone();
 
-                            let has_prev = self.queue.len() > 1 && self.queue_idx > 0;
+                            let has_queue = self.has_media_queue();
                             let prev_resp = icon_btn(ui, Vec2::new(26.0, 28.0), |p, r, c| {
-                                let col = if has_prev {
+                                let col = if has_queue {
                                     c
                                 } else {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 60)
                                 };
                                 draw_prev(p, r, col);
                             });
-                            if has_prev && prev_resp.clicked() {
-                                self.play_queue_offset(-1);
+                            if has_queue && prev_resp.clicked() {
+                                self.step_media_queue(-1, false, ctx);
                             }
 
                             if icon_btn(ui, Vec2::new(30.0, 28.0), |p, r, c| {
@@ -4318,18 +8826,16 @@ impl StreamdApp {
                                 }
                             }
 
-                            let has_next =
-                                self.queue.len() > 1 && self.queue_idx + 1 < self.queue.len();
                             let next_resp = icon_btn(ui, Vec2::new(26.0, 28.0), |p, r, c| {
-                                let col = if has_next {
+                                let col = if has_queue {
                                     c
                                 } else {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 60)
                                 };
                                 draw_next(p, r, col);
                             });
-                            if has_next && next_resp.clicked() {
-                                self.play_queue_offset(1);
+                            if has_queue && next_resp.clicked() {
+                                self.step_media_queue(1, false, ctx);
                             }
 
                             if ui
@@ -4389,12 +8895,24 @@ impl StreamdApp {
                                 if icon_btn(ui, Vec2::new(30.0, 28.0), |p, r, c| {
                                     draw_fullscreen(p, r, c, self.is_fullscreen);
                                 })
+                                .on_hover_text("Fullscreen (F)")
                                 .clicked()
                                 {
                                     want_fs_toggle = true;
                                 }
 
-                                if icon_btn(ui, Vec2::new(30.0, 28.0), draw_sliders_icon).clicked()
+                                if icon_btn(ui, Vec2::new(30.0, 28.0), |p, r, c| {
+                                    draw_pip(p, r, c, self.mini_player);
+                                })
+                                .on_hover_text("Mini Player (P)")
+                                .clicked()
+                                {
+                                    want_mini_toggle = true;
+                                }
+
+                                if icon_btn(ui, Vec2::new(30.0, 28.0), draw_sliders_icon)
+                                    .on_hover_text("Options")
+                                    .clicked()
                                 {
                                     if self.studio_tab.is_some() {
                                         self.studio_tab = None;
@@ -4425,38 +8943,50 @@ impl StreamdApp {
                         false,
                     );
 
+                    if self.is_audio_session && self.opt_tab == OptTab::Video {
+                        self.opt_tab = OptTab::Audio;
+                    }
+                    if self.snap.chapters.is_empty() && self.opt_tab == OptTab::Chapters {
+                        self.opt_tab = OptTab::Video;
+                    }
                     ui.scope_builder(egui::UiBuilder::new().max_rect(orect), |ui| {
                         ui.set_opacity(oe);
                         let tab_h = 38.0;
-                        let tab_w = ow / 3.0;
+                        let has_chapters = !self.snap.chapters.is_empty();
+                        let tabs: Vec<(OptTab, &str)> = if self.is_audio_session {
+                            vec![(OptTab::Audio, "Audio"), (OptTab::Subs, "Lyrics")]
+                        } else if has_chapters {
+                            vec![
+                                (OptTab::Audio, "Audio"),
+                                (OptTab::Subs, "Subtitles"),
+                                (OptTab::Video, "Video"),
+                                (OptTab::Chapters, "Chapters"),
+                            ]
+                        } else {
+                            vec![
+                                (OptTab::Audio, "Audio"),
+                                (OptTab::Subs, "Subtitles"),
+                                (OptTab::Video, "Video"),
+                            ]
+                        };
+                        let tab_w = ow / tabs.len() as f32;
                         let foot_h = 38.0;
 
-                        // Pure bright-vs-dim tab headers (NO gray box, NO underline!)
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            for (tab, label) in [
-                                (OptTab::Audio, "Audio"),
-                                (
-                                    OptTab::Subs,
-                                    if self.is_audio_session {
-                                        "Lyrics"
-                                    } else {
-                                        "Subtitles"
-                                    },
-                                ),
-                                (OptTab::Video, "Video"),
-                            ] {
-                                let col = if self.opt_tab == tab {
+                            for (tab, label) in &tabs {
+                                let col = if self.opt_tab == *tab {
                                     Color32::WHITE
                                 } else {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 105)
                                 };
                                 let b = egui::Button::new(
-                                    egui::RichText::new(label).size(13.0).color(col),
+                                    egui::RichText::new(*label).size(12.5).color(col),
                                 )
+                                .frame(false)
                                 .fill(Color32::TRANSPARENT);
                                 if ui.add_sized(Vec2::new(tab_w, tab_h), b).clicked() {
-                                    self.opt_tab = tab;
+                                    self.opt_tab = *tab;
                                 }
                             }
                         });
@@ -4474,6 +9004,7 @@ impl StreamdApp {
                             (0.0_f32, OptTab::Audio),
                             (1.0_f32, OptTab::Subs),
                             (2.0_f32, OptTab::Video),
+                            (3.0_f32, OptTab::Chapters),
                         ] {
                             let dx = (p_idx - self.tab_slide_x) * (page_w + 16.0);
                             if dx.abs() > page_w + 14.0 {
@@ -4542,6 +9073,254 @@ impl StreamdApp {
                                                         m.set_volume(100.0);
                                                     }
                                                 }
+
+                                                // On-Device AI Voice Dubbing (Audio tab only!)
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    egui::RichText::new("AI Voice Dub")
+                                                        .size(11.5)
+                                                        .color(Color32::from_gray(145)),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        Vec2::new(6.0, 2.0);
+                                                    for (li, (code, _name)) in
+                                                        ai::TARGET_LANGUAGES.iter().enumerate()
+                                                    {
+                                                        let active = self.ai.target_lang_idx == li;
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new(
+                                                                        code.to_ascii_uppercase(),
+                                                                    )
+                                                                    .size(11.0)
+                                                                    .color(if active {
+                                                                        Color32::WHITE
+                                                                    } else {
+                                                                        Color32::from_gray(125)
+                                                                    }),
+                                                                )
+                                                                .frame(false)
+                                                                .fill(Color32::TRANSPARENT),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.ai.target_lang_idx = li;
+                                                        }
+                                                    }
+                                                });
+                                                let (bleed_v, bleed_rst) = labeled_bar(
+                                                    ui,
+                                                    row_w,
+                                                    "Original Voice Bleed",
+                                                    format!("{:.0}%", self.ai.orig_bleed * 100.0),
+                                                    (self.ai.orig_bleed * 100.0) as f64,
+                                                    0.0,
+                                                    15.0,
+                                                    Some(0.0),
+                                                );
+                                                if let Some(bv) = bleed_v {
+                                                    self.ai.orig_bleed = (bv as f32) / 100.0;
+                                                }
+                                                if bleed_rst {
+                                                    self.ai.orig_bleed = 0.0;
+                                                }
+                                                if !self.ai.pipeline_status.is_empty() {
+                                                    ui.horizontal(|ui| {
+                                                        ui_twin_trace(
+                                                            ui,
+                                                            &self.blur,
+                                                            6.0,
+                                                            Color32::WHITE,
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                &self.ai.pipeline_status,
+                                                            )
+                                                            .size(11.5)
+                                                            .color(Color32::from_gray(205)),
+                                                        );
+                                                        if icon_btn(
+                                                            ui,
+                                                            Vec2::new(18.0, 18.0),
+                                                            draw_close_x_small,
+                                                        )
+                                                        .on_hover_text("Cancel")
+                                                        .clicked()
+                                                        {
+                                                            self.ai.stop_pipeline();
+                                                            self.dub_waiting_pause = false;
+                                                            self.dub_failed = None;
+                                                        }
+                                                    });
+                                                } else if let Some(err) =
+                                                    &self.ai.pipeline_error.clone()
+                                                {
+                                                    ui.label(
+                                                        egui::RichText::new(err)
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(
+                                                                255, 130, 130,
+                                                            )),
+                                                    );
+                                                }
+                                                let (l_code, l_name) =
+                                                    ai::TARGET_LANGUAGES[self.ai.target_lang_idx];
+                                                if self.ai.has_asr() && self.ai.has_voice_cloner() {
+                                                    if ui
+                                                        .add_sized(
+                                                            Vec2::new(row_w, 28.0),
+                                                            egui::Button::new(
+                                                                egui::RichText::new(format!(
+                                                                    "AI Voice Dub ({})",
+                                                                    l_name
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(Color32::WHITE),
+                                                            )
+                                                            .frame(false)
+                                                            .fill(Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 20,
+                                                            )),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if let Some(s) = &self.session {
+                                                            // Stop any previous background dub cleanly (completed chunks stay cached on disk!)
+                                                            self.ai.stop_pipeline();
+                                                            // Detect original language from active audio track metadata (updated by Whisper if available)
+                                                            if let Some(orig_lang) = self
+                                                                .snap
+                                                                .audio_tracks
+                                                                .iter()
+                                                                .find(|t| {
+                                                                    t.title.as_deref()
+                                                                        != Some("AI Dub")
+                                                                })
+                                                                .and_then(|t| t.lang.as_deref())
+                                                            {
+                                                                let nm =
+                                                                    ai::lang_code_to_name(orig_lang);
+                                                                if nm != "Original" {
+                                                                    self.ai.detected_source_lang =
+                                                                        nm;
+                                                                }
+                                                            }
+                                                            let cancel = Arc::new(
+                                                                std::sync::atomic::AtomicBool::new(
+                                                                    false,
+                                                                ),
+                                                            );
+                                                            let bg_flag = Arc::new(
+                                                                std::sync::atomic::AtomicBool::new(
+                                                                    false,
+                                                                ),
+                                                            );
+                                                            let job_title = self
+                                                                .current_media_title()
+                                                                .unwrap_or_else(|| {
+                                                                    "Video".to_string()
+                                                                });
+                                                            self.active_dub_start = 0.0;
+                                                            self.active_dub_end = 0.0;
+                                                            self.pending_dub = None;
+                                                            self.dub_failed = None;
+                                                            self.dub_finishing = false;
+                                                            self.dub_waiting_pause = true;
+                                                            self.dub_counter.reset(
+                                                                ctx.input(|i| i.time),
+                                                                20.0,
+                                                            );
+                                                            self.opts_open = false;
+                                                            if let Some(m) = &mpv {
+                                                                m.set_paused(true);
+                                                            }
+                                                            self.ai.playhead_ms.store(
+                                                                (self.snap.position.max(0.0)
+                                                                    * 1000.0)
+                                                                    as u64,
+                                                                Relaxed,
+                                                            );
+                                                            self.ai.pipeline_cancel =
+                                                                cancel.clone();
+                                                            self.ai.background_mode =
+                                                                bg_flag.clone();
+                                                            self.ai.active_job_source =
+                                                                Some(self.session_source.clone());
+                                                            self.ai.active_job_title =
+                                                                Some(job_title);
+                                                            self.ai.active_job_lang =
+                                                                Some(l_name.into());
+                                                            self.ai.active_job_progress = (0, 0);
+                                                            self.ai.active_job_latest_dub = None;
+                                                            self.ai.pipeline_rx =
+                                                                Some(ai::spawn_ai_pipeline(
+                                                                    s.media_url.clone(),
+                                                                    self.session_source.clone(),
+                                                                    l_code.into(),
+                                                                    l_name.into(),
+                                                                    true,
+                                                                    self.ai.orig_bleed,
+                                                                    self.ai.playhead_ms.clone(),
+                                                                    bg_flag,
+                                                                    cancel,
+                                                                ));
+                                                        }
+                                                    }
+                                                } else if self.ai.is_downloading() {
+                                                    let (frac, speed_bps, _) = self
+                                                        .ai
+                                                        .tier_pack_progress(self.ai.selected_tier);
+                                                    ui.horizontal(|ui| {
+                                                        ui_twin_trace(
+                                                            ui,
+                                                            &self.blur,
+                                                            6.0,
+                                                            Color32::WHITE,
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{:.0}% · {:.1} MB/s",
+                                                                frac * 100.0,
+                                                                speed_bps as f64
+                                                                    / (1024.0 * 1024.0)
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(Color32::from_gray(195)),
+                                                        );
+                                                    });
+                                                } else {
+                                                    if ui
+                                                        .add_sized(
+                                                            Vec2::new(row_w, 28.0),
+                                                            egui::Button::new(
+                                                                egui::RichText::new(
+                                                                    "Download AI Features",
+                                                                )
+                                                                .size(12.0)
+                                                                .color(Color32::WHITE),
+                                                            )
+                                                            .frame(false)
+                                                            .fill(Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 18,
+                                                            )),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let t = self.ai.selected_tier;
+                                                        self.ai.download_tier_pack(t);
+                                                    }
+                                                }
                                             }
                                             OptTab::Subs => {
                                                 if self.is_audio_session {
@@ -4597,23 +9376,25 @@ impl StreamdApp {
                                                             .margin(Margin::symmetric(6, 5))
                                                             .desired_width(row_w - 56.0),
                                                         );
-                                                        if ui
-                                                            .add_sized(
-                                                                Vec2::new(48.0, 24.0),
-                                                                egui::Button::new(
-                                                                    egui::RichText::new("Find")
-                                                                        .color(Color32::BLACK)
-                                                                        .size(12.0),
-                                                                )
-                                                                .fill(Color32::WHITE),
-                                                            )
-                                                            .clicked()
+                                                        if icon_btn(
+                                                            ui,
+                                                            Vec2::new(28.0, 24.0),
+                                                            draw_search,
+                                                        )
+                                                        .clicked()
                                                         {
                                                             let q = self.lyrics_query.clone();
                                                             self.start_lyrics_search(q);
                                                         }
                                                     });
-                                                    if !self.lyrics_msg.is_empty() {
+                                                    if self.lyrics_rx.is_some() {
+                                                        ui_twin_trace(
+                                                            ui,
+                                                            &self.blur,
+                                                            6.5,
+                                                            Color32::WHITE,
+                                                        );
+                                                    } else if !self.lyrics_msg.is_empty() {
                                                         ui.label(
                                                             egui::RichText::new(&self.lyrics_msg)
                                                                 .size(11.5)
@@ -4756,6 +9537,162 @@ impl StreamdApp {
                                                         if let Some(m) = &mpv {
                                                             m.set_sub_delay(0.0);
                                                         }
+                                                    }
+
+                                                    // On-Device AI Subtitles (Subtitles tab only!)
+                                                    ui.add_space(10.0);
+                                                    ui.label(
+                                                        egui::RichText::new("AI Subtitles")
+                                                            .size(11.5)
+                                                            .color(Color32::from_gray(145)),
+                                                    );
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing =
+                                                            Vec2::new(6.0, 2.0);
+                                                        for (li, (code, _name)) in
+                                                            ai::TARGET_LANGUAGES.iter().enumerate()
+                                                        {
+                                                            let active =
+                                                                self.ai.target_lang_idx == li;
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(
+                                                                        egui::RichText::new(
+                                                                            code.to_ascii_uppercase(),
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .color(if active {
+                                                                            Color32::WHITE
+                                                                        } else {
+                                                                            Color32::from_gray(125)
+                                                                        }),
+                                                                    )
+                                                                    .frame(false)
+                                                                    .fill(Color32::TRANSPARENT),
+                                                                )
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.ai.target_lang_idx = li;
+                                                            }
+                                                        }
+                                                    });
+                                                    if !self.ai.pipeline_status.is_empty() {
+                                                        ui.horizontal(|ui| {
+                                                            ui_twin_trace(
+                                                                ui,
+                                                                &self.blur,
+                                                                6.0,
+                                                                Color32::WHITE,
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    &self.ai.pipeline_status,
+                                                                )
+                                                                .size(11.5)
+                                                                .color(Color32::from_gray(205)),
+                                                            );
+                                                            if icon_btn(
+                                                                ui,
+                                                                Vec2::new(18.0, 18.0),
+                                                                draw_close_x_small,
+                                                            )
+                                                            .on_hover_text("Cancel")
+                                                            .clicked()
+                                                            {
+                                                                self.ai.stop_pipeline();
+                                                            }
+                                                        });
+                                                    } else if let Some(err) =
+                                                        &self.ai.pipeline_error.clone()
+                                                    {
+                                                        ui.label(
+                                                            egui::RichText::new(err)
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(
+                                                                    255, 130, 130,
+                                                                )),
+                                                        );
+                                                    }
+                                                    let (l_code, l_name) =
+                                                        ai::TARGET_LANGUAGES[self.ai.target_lang_idx];
+                                                    if self.ai.has_asr() {
+                                                        if ui
+                                                            .add_sized(
+                                                                Vec2::new(row_w, 28.0),
+                                                                egui::Button::new(
+                                                                    egui::RichText::new(format!(
+                                                                        "AI Subtitles ({})",
+                                                                        l_name
+                                                                    ))
+                                                                    .size(12.0)
+                                                                    .color(Color32::WHITE),
+                                                                )
+                                                                .frame(false)
+                                                                .fill(
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        255, 255, 255, 20,
+                                                                    ),
+                                                                ),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                            && self.ai.pipeline_rx.is_none()
+                                                        {
+                                                            if let Some(s) = &self.session {
+                                                                let cancel = Arc::new(
+                                                                    std::sync::atomic::AtomicBool::new(
+                                                                        false,
+                                                                    ),
+                                                                );
+                                                                let bg_flag = Arc::new(
+                                                                    std::sync::atomic::AtomicBool::new(
+                                                                        false,
+                                                                    ),
+                                                                );
+                                                                self.ai.stop_pipeline();
+                                                                self.ai.playhead_ms.store(
+                                                                    (self.snap.position.max(0.0)
+                                                                        * 1000.0)
+                                                                        as u64,
+                                                                    Relaxed,
+                                                                );
+                                                                self.ai.pipeline_cancel =
+                                                                    cancel.clone();
+                                                                self.ai.background_mode =
+                                                                    bg_flag.clone();
+                                                                self.ai.active_job_source =
+                                                                    Some(self.session_source.clone());
+                                                                self.ai.active_job_title =
+                                                                    self.current_media_title();
+                                                                self.ai.active_job_lang =
+                                                                    Some(l_name.into());
+                                                                self.ai.pipeline_rx =
+                                                                    Some(ai::spawn_ai_pipeline(
+                                                                        s.media_url.clone(),
+                                                                        self.session_source.clone(),
+                                                                        l_code.into(),
+                                                                        l_name.into(),
+                                                                        false,
+                                                                        self.ai.orig_bleed,
+                                                                        self.ai.playhead_ms.clone(),
+                                                                        bg_flag,
+                                                                        cancel,
+                                                                    ));
+                                                            }
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                "Download AI Auto Dubbing in Home → Settings",
+                                                            )
+                                                            .size(11.0)
+                                                            .color(Color32::from_gray(135)),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -4915,6 +9852,7 @@ impl StreamdApp {
                                                                         Color32::from_gray(130)
                                                                     }),
                                                                 )
+                                                                .frame(false)
                                                                 .fill(Color32::TRANSPARENT),
                                                             )
                                                             .clicked()
@@ -4926,6 +9864,98 @@ impl StreamdApp {
                                                         }
                                                     }
                                                 });
+
+                                                // Direct offline save for any streaming / YouTube link!
+                                                if let Some(sess) = self.session.clone() {
+                                                    if !sess.is_local {
+                                                        ui.add_space(8.0);
+                                                        let save_lbl = match self.offline_save_pct {
+                                                            Some(p) => format!(
+                                                                "Saving offline… {:.0}%",
+                                                                p * 100.0
+                                                            ),
+                                                            None => "Save Offline".into(),
+                                                        };
+                                                        if ui
+                                                            .add_sized(
+                                                                Vec2::new(row_w, 28.0),
+                                                                egui::Button::new(
+                                                                    egui::RichText::new(save_lbl)
+                                                                        .size(12.5)
+                                                                        .color(Color32::WHITE),
+                                                                )
+                                                                .frame(false)
+                                                                .fill(
+                                                                    Color32::from_rgba_unmultiplied(
+                                                                        255, 255, 255, 16,
+                                                                    ),
+                                                                ),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                            && self.offline_save_rx.is_none()
+                                                        {
+                                                            let title_hint = self.title.clone();
+                                                            let url_src =
+                                                                self.session_source.clone();
+                                                            self.start_save_offline(
+                                                                Some(sess.id),
+                                                                url_src,
+                                                                &title_hint,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            OptTab::Chapters => {
+                                                for (ci, ch) in
+                                                    self.snap.chapters.clone().iter().enumerate()
+                                                {
+                                                    let active =
+                                                        self.snap.active_chapter == ci as i64;
+                                                    let title_str = if ch.title.trim().is_empty() {
+                                                        format!("Chapter {}", ci + 1)
+                                                    } else {
+                                                        ch.title.chars().take(26).collect()
+                                                    };
+                                                    let ts = fmt_time(ch.time);
+                                                    let (rr, resp) = ui.allocate_exact_size(
+                                                        Vec2::new(row_w, 26.0),
+                                                        Sense::click(),
+                                                    );
+                                                    let col = if active || resp.hovered() {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        Color32::from_gray(155)
+                                                    };
+                                                    ui.painter().text(
+                                                        Pos2::new(rr.left() + 2.0, rr.center().y),
+                                                        Align2::LEFT_CENTER,
+                                                        title_str,
+                                                        FontId::proportional(12.0),
+                                                        col,
+                                                    );
+                                                    ui.painter().text(
+                                                        Pos2::new(rr.right() - 2.0, rr.center().y),
+                                                        Align2::RIGHT_CENTER,
+                                                        ts,
+                                                        FontId::proportional(11.0),
+                                                        Color32::from_gray(135),
+                                                    );
+                                                    if resp
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if let Some(m) = &mpv {
+                                                            m.seek_absolute(ch.time);
+                                                        }
+                                                        self.last_mouse_move = Instant::now();
+                                                    }
+                                                }
                                             }
                                         }
                                     });
@@ -4939,7 +9969,11 @@ impl StreamdApp {
                         );
                         ui.scope_builder(egui::UiBuilder::new().max_rect(foot_rect), |ui| {
                             if more_options_row(ui, ow - 28.0, "More options") {
-                                self.studio_tab = Some(self.opt_tab);
+                                self.studio_tab = Some(if self.opt_tab == OptTab::Chapters {
+                                    OptTab::Video
+                                } else {
+                                    self.opt_tab
+                                });
                                 self.opts_open = false;
                             }
                         });
@@ -4981,17 +10015,21 @@ impl StreamdApp {
                         let row_w = inner.width() - 8.0;
                         let mpv = self.mpv.clone();
 
-                        // Header with Back + Category switcher
                         ui.horizontal(|ui| {
                             if icon_btn(ui, Vec2::new(26.0, 26.0), draw_back).clicked() {
                                 self.studio_tab = None;
                                 return;
                             }
-                            for (tab, lbl) in [
-                                (OptTab::Video, "Video"),
-                                (OptTab::Audio, "Audio"),
-                                (OptTab::Subs, "Subtitles"),
-                            ] {
+                            let studio_tabs: Vec<(OptTab, &str)> = if self.is_audio_session {
+                                vec![(OptTab::Audio, "Audio"), (OptTab::Subs, "Lyrics")]
+                            } else {
+                                vec![
+                                    (OptTab::Video, "Video"),
+                                    (OptTab::Audio, "Audio"),
+                                    (OptTab::Subs, "Subtitles"),
+                                ]
+                            };
+                            for (tab, lbl) in studio_tabs {
                                 let on = active_studio == tab;
                                 if ui
                                     .add(
@@ -5017,7 +10055,7 @@ impl StreamdApp {
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
                                 match active_studio {
-                                    OptTab::Video => {
+                                    OptTab::Video | OptTab::Chapters => {
                                         let (z, rz) = labeled_bar(
                                             ui,
                                             row_w,
@@ -5636,20 +10674,11 @@ impl StreamdApp {
                                                     .margin(Margin::symmetric(6, 6))
                                                     .desired_width(36.0),
                                             );
-                                            if ui
-                                                .add_sized(
-                                                    Vec2::new(48.0, 26.0),
-                                                    egui::Button::new(
-                                                        egui::RichText::new("Find")
-                                                            .color(Color32::BLACK)
-                                                            .size(12.0),
-                                                    )
-                                                    .fill(Color32::WHITE),
-                                                )
+                                            if icon_btn(ui, Vec2::new(28.0, 26.0), draw_search)
                                                 .clicked()
                                                 && !self.sub_query.trim().is_empty()
                                             {
-                                                self.sub_msg = "Searching…".into();
+                                                self.sub_msg.clear();
                                                 let eng = self.engine.clone();
                                                 let q = self.sub_query.clone();
                                                 let l = self.sub_lang.clone();
@@ -5660,7 +10689,10 @@ impl StreamdApp {
                                                 });
                                             }
                                         });
-                                        if !self.sub_msg.is_empty() {
+                                        if self.sub_search_rx.is_some() || self.sub_dl_rx.is_some()
+                                        {
+                                            ui_twin_trace(ui, &self.blur, 6.5, Color32::WHITE);
+                                        } else if !self.sub_msg.is_empty() {
                                             ui.label(
                                                 egui::RichText::new(&self.sub_msg)
                                                     .size(11.5)
@@ -5685,7 +10717,7 @@ impl StreamdApp {
                                                 )
                                                 .clicked()
                                             {
-                                                self.sub_msg = "Downloading…".into();
+                                                self.sub_msg.clear();
                                                 let eng = self.engine.clone();
                                                 let dl = item.download_url.clone();
                                                 let (tx, rx) = mpsc::channel();
@@ -5719,8 +10751,256 @@ impl StreamdApp {
                             });
                     });
                 }
+
+                // Smooth slow melt-out of the loading blur & Twin Trace directly over the live video!
+                if self.load_overlay_t > 0.005 {
+                    let la = smoothstep(self.load_overlay_t);
+                    paint_frosted(
+                        ui.painter(),
+                        &self.blur,
+                        full_rect,
+                        [0.035, 0.035, 0.045, 0.62],
+                        la,
+                        false,
+                    );
+                    let lt = ctx.input(|i| i.time);
+                    self.load_counter.paint(
+                        ui.painter(),
+                        &self.blur,
+                        full_rect.center(),
+                        42.0,
+                        lt,
+                        la,
+                    );
+                }
+
+                // 7. Smooth Full-Screen Frosted AI Dubbing Waiting / Section-Error Overlay
+                // (Blurs smoothly in & out over the paused video with exact Twin Trace animation!)
+                if self.dub_overlay_t > 0.005 {
+                    let da = smoothstep(self.dub_overlay_t);
+                    paint_frosted(
+                        ui.painter(),
+                        &self.blur,
+                        full_rect,
+                        [0.035, 0.035, 0.045, 0.70],
+                        da,
+                        false,
+                    );
+                    // Swallow all pointer clicks across full_rect so NOTHING behind the blur is clickable!
+                    let _ = ui.interact(
+                        full_rect,
+                        egui::Id::new("dub_ov_shield"),
+                        Sense::click_and_drag(),
+                    );
+                    // Top-left Back arrow so user can return to Home & watch another movie while dubbing continues!
+                    let back_r = Rect::from_min_size(
+                        Pos2::new(full_rect.left() + 20.0, full_rect.top() + 18.0),
+                        Vec2::new(34.0, 34.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(back_r), |ui| {
+                        ui.set_opacity(da);
+                        if icon_btn(ui, Vec2::new(34.0, 34.0), draw_back)
+                            .on_hover_text("Back to Home (keeps dubbing in background)")
+                            .clicked()
+                        {
+                            self.begin_close_morph(ctx);
+                        }
+                    });
+                    let default_lang = if self.ai.detected_source_lang.is_empty() {
+                        "Original".to_string()
+                    } else {
+                        self.ai.detected_source_lang.clone()
+                    };
+                    let interactive_ov =
+                        self.dub_waiting_pause || self.dub_finishing || self.dub_failed.is_some();
+                    let box_r =
+                        Rect::from_center_size(full_rect.center(), Vec2::new(400.0, 236.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(box_r), |ui| {
+                        ui.set_opacity(da);
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 14.0);
+                            if let Some(fail_reason) = self.dub_failed.clone() {
+                                ui.add_space(28.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Couldn't generate dubbing for this section",
+                                    )
+                                    .size(16.5)
+                                    .color(Color32::WHITE),
+                                );
+                                if !fail_reason.is_empty()
+                                    && fail_reason != "Couldn't generate dubbing for this section."
+                                {
+                                    ui.label(
+                                        egui::RichText::new(fail_reason)
+                                            .size(12.0)
+                                            .color(Color32::from_gray(165)),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                let cont_btn = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!(
+                                            "Continue in {default_lang}"
+                                        ))
+                                        .size(13.5)
+                                        .color(Color32::WHITE),
+                                    )
+                                    .frame(false)
+                                    .fill(Color32::TRANSPARENT),
+                                );
+                                if interactive_ov
+                                    && cont_btn
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    self.ai.stop_pipeline();
+                                    self.dub_failed = None;
+                                    self.dub_waiting_pause = false;
+                                    self.dub_finishing = false;
+                                    self.active_dub_end = 0.0;
+                                    self.pending_dub = None;
+                                    if let Some(m) = &self.mpv {
+                                        if let Some(orig) = self
+                                            .snap
+                                            .audio_tracks
+                                            .iter()
+                                            .find(|t| t.title.as_deref() != Some("AI Dub"))
+                                        {
+                                            m.set_audio_track(orig.id);
+                                        }
+                                        m.set_paused(false);
+                                    }
+                                }
+                                let retry_btn = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Try Again")
+                                            .size(12.5)
+                                            .color(Color32::from_gray(175)),
+                                    )
+                                    .frame(false)
+                                    .fill(Color32::TRANSPARENT),
+                                );
+                                if interactive_ov
+                                    && retry_btn
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    let (l_code, l_name) =
+                                        ai::TARGET_LANGUAGES[self.ai.target_lang_idx];
+                                    if let Some(s) = &self.session {
+                                        let cancel = Arc::new(
+                                            std::sync::atomic::AtomicBool::new(false),
+                                        );
+                                        let bg_flag = Arc::new(
+                                            std::sync::atomic::AtomicBool::new(false),
+                                        );
+                                        self.ai.stop_pipeline();
+                                        self.dub_failed = None;
+                                        self.dub_finishing = false;
+                                        self.dub_waiting_pause = true;
+                                        self.dub_counter
+                                            .reset(ui.ctx().input(|i| i.time), 20.0);
+                                        self.ai.playhead_ms.store(
+                                            (self.snap.position.max(0.0) * 1000.0) as u64,
+                                            Relaxed,
+                                        );
+                                        self.ai.pipeline_cancel = cancel.clone();
+                                        self.ai.background_mode = bg_flag.clone();
+                                        self.ai.active_job_source =
+                                            Some(self.session_source.clone());
+                                        self.ai.active_job_title = self.current_media_title();
+                                        self.ai.active_job_lang = Some(l_name.into());
+                                        self.ai.pipeline_rx = Some(ai::spawn_ai_pipeline(
+                                            s.media_url.clone(),
+                                            self.session_source.clone(),
+                                            l_code.into(),
+                                            l_name.into(),
+                                            true,
+                                            self.ai.orig_bleed,
+                                            self.ai.playhead_ms.clone(),
+                                            bg_flag,
+                                            cancel,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                ui.add_space(6.0);
+                                let lt = ui.ctx().input(|i| i.time);
+                                let (tr_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(118.0), Sense::hover());
+                                self.dub_counter.paint(
+                                    ui.painter(),
+                                    &self.blur,
+                                    tr_r.center(),
+                                    44.0,
+                                    lt,
+                                    da,
+                                );
+                                ui.ctx().request_repaint();
+                                let sub_lbl = if self.dub_finishing {
+                                    let (_, l_name) =
+                                        ai::TARGET_LANGUAGES[self.ai.target_lang_idx];
+                                    format!("{l_name} voice ready")
+                                } else if self.ai.pipeline_status.is_empty() {
+                                    let (_, l_name) =
+                                        ai::TARGET_LANGUAGES[self.ai.target_lang_idx];
+                                    format!("Preparing {l_name} voice dub")
+                                } else {
+                                    self.ai.pipeline_status.clone()
+                                };
+                                ui.label(
+                                    egui::RichText::new(sub_lbl)
+                                        .size(13.0)
+                                        .color(Color32::from_gray(215)),
+                                );
+                                let cont_btn = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!(
+                                            "Continue in {default_lang}"
+                                        ))
+                                        .size(12.5)
+                                        .color(Color32::from_gray(165)),
+                                    )
+                                    .frame(false)
+                                    .fill(Color32::TRANSPARENT),
+                                );
+                                if interactive_ov
+                                    && cont_btn
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    self.ai.stop_pipeline();
+                                    self.dub_waiting_pause = false;
+                                    self.dub_finishing = false;
+                                    self.dub_failed = None;
+                                    self.active_dub_start = 0.0;
+                                    self.active_dub_end = 0.0;
+                                    self.pending_dub = None;
+                                    if let Some(m) = &self.mpv {
+                                        if let Some(orig) = self
+                                            .snap
+                                            .audio_tracks
+                                            .iter()
+                                            .find(|t| t.title.as_deref() != Some("AI Dub"))
+                                        {
+                                            m.set_audio_track(orig.id);
+                                        }
+                                        m.set_paused(false);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
             });
 
+        if want_start_drag {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if want_mini_toggle {
+            self.set_mini_player(!self.mini_player, ctx);
+        }
         if want_fs_toggle {
             self.is_fullscreen = !self.is_fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
@@ -5734,6 +11014,233 @@ impl StreamdApp {
 
 impl eframe::App for StreamdApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.mini_apply_frames > 0 {
+            self.mini_apply_frames -= 1;
+            set_macos_mini_over_fullscreen(self.mini_player);
+            ctx.request_repaint();
+        }
+        let job_matches_player = self.player_open
+            && !self.session_source.is_empty()
+            && self.ai.active_job_source.as_deref() == Some(self.session_source.as_str());
+        if job_matches_player {
+            self.ai.background_mode.store(false, Relaxed);
+            if self.snap.duration > 0.0 {
+                self.ai
+                    .playhead_ms
+                    .store((self.snap.position.max(0.0) * 1000.0) as u64, Relaxed);
+                // Reopened a video that has been dubbing in the background -> attach ready dub immediately!
+                if self.active_dub_end == 0.0 {
+                    if let Some((path, cs, ce)) = self.ai.active_job_latest_dub.clone() {
+                        if let Some(mpv) = &self.mpv {
+                            let prev_ai_aid = self
+                                .snap
+                                .audio_tracks
+                                .iter()
+                                .find(|t| t.title.as_deref() == Some("AI Dub"))
+                                .map(|t| t.id);
+                            mpv.add_audio_file(&path.to_string_lossy(), "AI Dub");
+                            if let Some(old_id) = prev_ai_aid {
+                                mpv.remove_audio_track(old_id);
+                            }
+                        }
+                        self.active_dub_start = cs;
+                        self.active_dub_end = ce;
+                        self.pending_dub = None;
+                    }
+                }
+            }
+        }
+        let (ai_repaint, ai_events) = self.ai.poll();
+        if ai_repaint {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        // Continuously sample live download speed even when minimized so the Area graph never freezes,
+        // never drops its left end, and always rises smoothly from the bottom-left corner (0%)!
+        if self.ai.is_downloading() {
+            let (now_s, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.05)));
+            let (frac, speed_bps, _) = self.ai.tier_pack_progress(self.ai.selected_tier);
+            let mbps = (speed_bps as f32 / (1024.0 * 1024.0)).max(0.0);
+            self.dl_counter.tick(now_s, dt, Some(frac * 100.0));
+            if self.dl_last_sample.elapsed() >= Duration::from_millis(120) {
+                self.dl_last_sample = Instant::now();
+                let last_prog = self.dl_speed_hist.last().map(|&(p, _)| p).unwrap_or(-1.0);
+                if self.dl_speed_hist.is_empty() || frac > last_prog + 0.0025 {
+                    if self.dl_speed_hist.len() >= 220 {
+                        // Evenly decimate interior points — NEVER drop the left origin!
+                        let mut slim = Vec::with_capacity(112);
+                        for (idx, &pt) in self.dl_speed_hist.iter().enumerate() {
+                            if idx == 0 || idx % 2 == 0 {
+                                slim.push(pt);
+                            }
+                        }
+                        self.dl_speed_hist = slim;
+                    }
+                    self.dl_speed_hist.push((frac, mbps));
+                } else if let Some(last) = self.dl_speed_hist.last_mut() {
+                    last.0 = frac.max(last.0);
+                    last.1 = last.1 * 0.5 + mbps * 0.5;
+                }
+            }
+            let mx = self
+                .dl_speed_hist
+                .iter()
+                .map(|&(_, s)| s)
+                .fold(mbps, f32::max);
+            self.dl_graph_ym += ((mx * 1.25).max(6.0) - self.dl_graph_ym) * 0.08;
+        }
+        for ev in ai_events {
+            match ev {
+                ai::AiPipelineEvent::SubtitlesReady(vtt) => {
+                    if job_matches_player {
+                        if let Some(mpv) = &self.mpv {
+                            mpv.add_sub_file(&vtt.to_string_lossy());
+                        }
+                        self.flash("AI Subtitles loaded");
+                    }
+                }
+                ai::AiPipelineEvent::DubReady {
+                    path,
+                    chunk_start,
+                    chunk_end,
+                    is_first,
+                } => {
+                    if !job_matches_player {
+                        continue;
+                    }
+                    if is_first || self.dub_waiting_pause {
+                        if let Some(mpv) = &self.mpv {
+                            let prev_ai_aid = self
+                                .snap
+                                .audio_tracks
+                                .iter()
+                                .find(|t| t.title.as_deref() == Some("AI Dub"))
+                                .map(|t| t.id);
+                            mpv.add_audio_file(&path.to_string_lossy(), "AI Dub");
+                            if let Some(old_id) = prev_ai_aid {
+                                mpv.remove_audio_track(old_id);
+                            }
+                            if is_first
+                                && (self.snap.position < chunk_start
+                                    || self.snap.position + 1.0 >= chunk_end)
+                            {
+                                mpv.seek_absolute(chunk_start);
+                            }
+                        }
+                        if is_first {
+                            self.active_dub_start = chunk_start;
+                        }
+                        self.active_dub_end = chunk_end;
+                        self.pending_dub = None;
+                        self.dub_failed = None;
+                        // Trigger the smooth Hermite square-seal + rolling 100 finish before unblurring!
+                        let now_s = ctx.input(|i| i.time);
+                        self.dub_counter.trigger_finish(now_s);
+                        self.dub_finishing = true;
+                        self.dub_waiting_pause = false;
+                    } else {
+                        // Buffer latest spliced track and swap seamlessly right before active_dub_end!
+                        self.pending_dub = Some((path, chunk_end));
+                    }
+                }
+                ai::AiPipelineEvent::Error(e) => {
+                    if job_matches_player && (self.dub_waiting_pause || self.active_dub_end > 0.0) {
+                        self.dub_waiting_pause = false;
+                        self.dub_failed = Some(e);
+                        if let Some(mpv) = &self.mpv {
+                            mpv.set_paused(true);
+                        }
+                    } else if job_matches_player {
+                        self.flash(e);
+                    }
+                }
+                ai::AiPipelineEvent::Finished => {
+                    if !job_matches_player {
+                        let t = self
+                            .ai
+                            .active_job_title
+                            .clone()
+                            .unwrap_or_else(|| "Video".into());
+                        let l = self
+                            .ai
+                            .active_job_lang
+                            .clone()
+                            .unwrap_or_else(|| "AI".into());
+                        let msg = format!("{t} · {l} dub ready");
+                        if self.player_open {
+                            self.flash(msg);
+                        } else {
+                            self.home_toast = Some((msg, Instant::now()));
+                        }
+                    }
+                }
+                ai::AiPipelineEvent::SourceLangDetected(_)
+                | ai::AiPipelineEvent::ChunkProgress { .. }
+                | ai::AiPipelineEvent::Status(_) => {}
+            }
+        }
+        // Seamlessly swap buffered rolling dub track into mpv right before reaching active_dub_end (or when paused)
+        if job_matches_player {
+            if let Some((path, new_end)) = self.pending_dub.clone() {
+                if self.snap.paused || self.snap.position + 4.5 >= self.active_dub_end {
+                    if let Some(mpv) = &self.mpv {
+                        let prev_ai_aid = self
+                            .snap
+                            .audio_tracks
+                            .iter()
+                            .find(|t| t.title.as_deref() == Some("AI Dub"))
+                            .map(|t| t.id);
+                        mpv.add_audio_file(&path.to_string_lossy(), "AI Dub");
+                        if let Some(old_id) = prev_ai_aid {
+                            mpv.remove_audio_track(old_id);
+                        }
+                        if self.dub_waiting_pause {
+                            mpv.set_paused(false);
+                        }
+                    }
+                    self.active_dub_end = new_end;
+                    self.pending_dub = None;
+                    self.dub_waiting_pause = false;
+                }
+            } else if self.ai.pipeline_rx.is_some()
+                && self.active_dub_end > 0.0
+                && !self.dub_waiting_pause
+                && self.dub_failed.is_none()
+                && !self.snap.paused
+                && self.snap.position + 0.5 >= self.active_dub_end
+            {
+                // Playhead caught up to the dubbing frontier — smoothly pause & blur with Twin Trace Counter
+                // instead of silently falling back into undubbed English!
+                self.dub_waiting_pause = true;
+                self.dub_finishing = false;
+                self.dub_counter.reset(ctx.input(|i| i.time), 16.0);
+                if let Some(mpv) = &self.mpv {
+                    mpv.set_paused(true);
+                }
+            }
+        }
+        // Receive decoded Background / Card Wallpaper animated frames
+        while let Ok((is_bg, frames)) = self.surface_rx.try_recv() {
+            let loaded: Vec<(TextureHandle, f32)> = frames
+                .into_iter()
+                .enumerate()
+                .map(|(i, (ci, d))| {
+                    (
+                        ctx.load_texture(format!("surf_{is_bg}_{i}"), ci, TextureOptions::LINEAR),
+                        d,
+                    )
+                })
+                .collect();
+            let target = if is_bg {
+                &mut self.bg_surface
+            } else {
+                &mut self.card_surface
+            };
+            target.frames = loaded;
+            target.frame_idx = 0;
+            target.last_advance = Instant::now();
+            target.solid = None;
+        }
+
         // Receive decoded full-res photo for PhotoViewer
         while let Ok((src_key, ci)) = self.photo_rx.try_recv() {
             let tex = ctx.load_texture(format!("photo_{src_key}"), ci, TextureOptions::LINEAR);
@@ -5746,6 +11253,17 @@ impl eframe::App for StreamdApp {
 
         // Receive decoded Cover-Flow card thumbnails (root items AND isolated folder children!)
         while let Ok((src_key, is_poster, ci)) = self.card_thumb_rx.try_recv() {
+            // Persist poster & resume thumbnails to disk for remote links and video/audio resume
+            // frames so titles & thumbnails survive restarts until the item is removed!
+            let should_persist = self.library.iter().any(|item| {
+                item.source == src_key
+                    && (!item.is_local
+                        || item.kind == MediaKind::Video
+                        || item.kind == MediaKind::Audio)
+            });
+            if should_persist && (!is_poster || !thumb_cache_path(&src_key, true).exists()) {
+                save_cached_thumb_async(src_key.clone(), is_poster, &ci);
+            }
             let tex = ctx.load_texture(
                 format!("card_{}_{}", is_poster, src_key),
                 ci,
@@ -5794,11 +11312,46 @@ impl eframe::App for StreamdApp {
                 self.opening = false;
                 self.open_rx = None;
                 match res {
-                    Ok(meta) => self.activate_session(meta),
+                    Ok(meta) => self.activate_session(meta, true),
                     Err(e) => self.err_msg = e.to_string(),
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
+        if let Some(rx) = &self.offline_save_rx {
+            let mut finished = false;
+            let mut done_msg: Option<String> = None;
+            let mut err_out: Option<String> = None;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Ok(p) if p >= 1.0 => {
+                        finished = true;
+                        done_msg = Some("Saved offline".into());
+                    }
+                    Ok(p) => {
+                        self.offline_save_pct = Some(p);
+                    }
+                    Err(e) => {
+                        finished = true;
+                        err_out = Some(e);
+                    }
+                }
+            }
+            if finished {
+                self.offline_save_rx = None;
+                self.offline_save_pct = None;
+                if let Some(m) = done_msg {
+                    self.flash(m.clone());
+                    self.home_toast = Some((m, Instant::now()));
+                }
+                if let Some(e) = err_out {
+                    self.flash(e.clone());
+                    self.err_msg = e;
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
             }
         }
 
@@ -5814,6 +11367,13 @@ impl eframe::App for StreamdApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Persist folder history, exact file indices, and playback timestamps (while wiping .part temp cache!)
+        if let Some(fi) = self.active_folder {
+            if let Some(f) = self.library.get_mut(fi) {
+                f.last_idx = self.folder_carousel_target;
+            }
+        }
+        self.save_library();
         if let Some(mpv) = &self.mpv {
             mpv.destroy();
         }

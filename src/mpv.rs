@@ -92,6 +92,14 @@ impl TrackInfo {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ChapterInfo {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub time: f64,
+}
+
 #[derive(Clone, Default)]
 pub struct PlayerSnapshot {
     pub position: f64,
@@ -126,6 +134,8 @@ pub struct PlayerSnapshot {
     pub sub_tracks: Vec<TrackInfo>,
     pub active_aid: i64,
     pub active_sid: i64,
+    pub chapters: Vec<ChapterInfo>,
+    pub active_chapter: i64,
 }
 
 struct MpvApi {
@@ -338,6 +348,15 @@ impl MpvPlayer {
 
         set_opt("vo", "libmpv");
         set_opt("hwdec", "auto-safe");
+        set_opt("ytdl", "yes");
+        set_opt("ytdl-format", "bestvideo[height<=2160]+bestaudio/best");
+        set_opt(
+            "ytdl-raw-options",
+            "write-subs=,write-auto-subs=,sub-langs=^(en|es|fr|de|hi|ja|ko|pt|ar|zh),sub-format=vtt/srt/best",
+        );
+        set_opt("sub-auto", "fuzzy");
+        set_opt("slang", "en,eng,en-US,en-GB");
+        set_opt("sid", "no");
         set_opt("keep-open", "yes");
         set_opt("cache", "yes");
         set_opt("cache-pause-initial", "no");
@@ -350,7 +369,8 @@ impl MpvPlayer {
         set_opt("volume-max", "300");
         set_opt("osc", "no");
         set_opt("osd-level", "0");
-        set_opt("sub-font-size", "42");
+        set_opt("sub-font-size", "36");
+        set_opt("sub-pos", "92");
         set_opt("sub-border-size", "2");
         set_opt("sub-shadow-offset", "1");
 
@@ -560,6 +580,16 @@ impl MpvPlayer {
 
     pub fn add_sub_file(&self, path: &str) {
         self.cmd_async(&["sub-add", path, "select"]);
+    }
+
+    pub fn add_audio_file(&self, path: &str, title: &str) {
+        self.cmd_async(&["audio-add", path, "select", title]);
+    }
+
+    pub fn remove_audio_track(&self, aid: i64) {
+        if aid > 0 {
+            self.cmd_async(&["audio-remove", &aid.to_string()]);
+        }
     }
 
     pub fn set_sub_pos(&self, pos: i64) {
@@ -839,6 +869,11 @@ impl MpvPlayer {
             .find(|t| t.selected)
             .map(|t| t.id)
             .unwrap_or(0);
+        let chapters: Vec<ChapterInfo> = self
+            .get_string("chapter-list")
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default();
+        let active_chapter = self.get_int64("chapter");
 
         PlayerSnapshot {
             position: self.get_double("time-pos").max(0.0),
@@ -897,6 +932,8 @@ impl MpvPlayer {
             sub_tracks,
             active_aid,
             active_sid,
+            chapters,
+            active_chapter,
         }
     }
 
