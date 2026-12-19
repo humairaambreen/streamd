@@ -252,6 +252,29 @@ fn build_headers(o: &OpenReq) -> anyhow::Result<HeaderMap> {
     Ok(hm)
 }
 
+fn catalog_request(req: OpenReq) -> OpenReq {
+    OpenReq {
+        url: req.url,
+        ..OpenReq::default()
+    }
+}
+
+fn check_catalog_response(status: StatusCode, headers: &HeaderMap) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !status.is_redirection(),
+        "catalog stream redirects unsupported"
+    );
+    anyhow::ensure!(
+        !is_html_response(headers),
+        "Catalog stream returned a webpage; a direct media URL is required. Authentication is unsupported in v1."
+    );
+    anyhow::ensure!(
+        status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
+        "Catalog stream access denied; authentication is unsupported in v1."
+    );
+    Ok(())
+}
+
 fn origin_referer(url: &reqwest::Url) -> Option<HeaderValue> {
     let host = url.host_str()?;
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -276,6 +299,58 @@ fn is_html_response(headers: &HeaderMap) -> bool {
             l.contains("text/html") || l.contains("application/xhtml")
         })
         .unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpManifestKind {
+    Hls,
+    Dash,
+}
+
+fn http_manifest_kind(
+    original_url: &str,
+    final_url: &str,
+    headers: &HeaderMap,
+) -> Option<HttpManifestKind> {
+    let original = reqwest::Url::parse(original_url).ok()?;
+    let final_url = reqwest::Url::parse(final_url).ok()?;
+    if ![&original, &final_url]
+        .iter()
+        .all(|url| matches!(url.scheme(), "http" | "https"))
+        || is_html_response(headers)
+    {
+        return None;
+    }
+
+    let content_type = headers
+        .get(H::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match content_type.as_str() {
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" => {
+            return Some(HttpManifestKind::Hls);
+        }
+        "application/dash+xml" => return Some(HttpManifestKind::Dash),
+        _ => {}
+    }
+
+    // Inspect paths, not queries: signed URLs may contain arbitrary filenames.
+    // A generic .m3u playlist is not evidence of HLS or a channel catalog.
+    for url in [&final_url, &original] {
+        let path = url.path().to_ascii_lowercase();
+        if path.ends_with(".m3u8") {
+            return Some(HttpManifestKind::Hls);
+        }
+        if path.ends_with(".mpd") {
+            return Some(HttpManifestKind::Dash);
+        }
+    }
+    None
 }
 
 fn parse_range(range_hdr: &str, len: u64) -> Option<(u64, u64)> {
@@ -875,7 +950,26 @@ impl Engine {
     }
 
     pub fn open(&self, req: OpenReq) -> anyhow::Result<SessionMeta> {
-        let http = self.http.clone();
+        self.open_impl(req, false)
+    }
+
+    /// Opens catalog media without caller credentials or seed files.
+    /// V1 supports HTTPS only, with no authentication, proxies, or media redirects.
+    /// Engine HTTP fetches are pinned to validated public DNS addresses. This is
+    /// not a network sandbox: libmpv's nested manifest/segment requests bypass
+    /// this policy and may resolve again or follow redirects.
+    /// Callers must sanitize errors (including later worker errors) before display.
+    pub fn open_catalog(&self, req: OpenReq) -> anyhow::Result<SessionMeta> {
+        self.open_impl(req, true)
+    }
+
+    fn open_impl(&self, req: OpenReq, catalog: bool) -> anyhow::Result<SessionMeta> {
+        let (req, http) = if catalog {
+            let http = crate::sources::media_client(&req.url)?;
+            (catalog_request(req), http)
+        } else {
+            (req, self.http.clone())
+        };
         let dir = self.dir.clone();
         let port = self.port;
         let sess_map = self.sess.clone();
@@ -883,11 +977,14 @@ impl Engine {
 
         self.rt.block_on(async move {
             let url = req.url.trim().to_string();
-            let custom_ua = !req.user_agent.trim().is_empty();
+            let custom_ua = catalog || !req.user_agent.trim().is_empty();
             let init_headers = build_headers(&req)?;
             let (resp, active_headers) = probe_url(&http, &url, &init_headers, custom_ua).await?;
 
             let status = resp.status();
+            if catalog {
+                check_catalog_response(status, resp.headers())?;
+            }
             if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED {
                 let server = resp
                     .headers()
@@ -957,6 +1054,21 @@ impl Engine {
 
             let cd_name = parse_content_disposition_filename(resp.headers());
             let resolved_url = resp.url().to_string();
+            if http_manifest_kind(&url, &resolved_url, resp.headers()).is_some() {
+                // Let libmpv resolve relative segments and reload live manifests at
+                // their real base URI, rather than serving a frozen cached file.
+                return Ok(SessionMeta {
+                    id: format!(
+                        "manifest_{:x}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_nanos()
+                    ),
+                    name: cd_name.unwrap_or_else(|| url.clone()),
+                    media_url: resolved_url,
+                    is_local: false,
+                });
+            }
             let range_ok = status == StatusCode::PARTIAL_CONTENT;
 
             let total_len: u64 = if range_ok {
@@ -968,6 +1080,9 @@ impl Engine {
                         .headers(active_headers.clone())
                         .send()
                         .await?;
+                    if catalog {
+                        check_catalog_response(head_r.status(), head_r.headers())?;
+                    }
                     head_r
                         .headers()
                         .get(H::CONTENT_LENGTH)
@@ -1668,6 +1783,166 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_catalog_request_discards_caller_options() {
+        let req = catalog_request(OpenReq {
+            url: "https://example.com/live.m3u8".into(),
+            referer: "https://private.example/".into(),
+            cookie: "session=secret".into(),
+            user_agent: "custom-agent".into(),
+            seed_file: Some(PathBuf::from("private.part")),
+        });
+        assert_eq!(req.url, "https://example.com/live.m3u8");
+        assert!(req.referer.is_empty());
+        assert!(req.cookie.is_empty());
+        assert!(req.user_agent.is_empty());
+        assert!(req.seed_file.is_none());
+        let headers = build_headers(&req).unwrap();
+        assert_eq!(headers[H::USER_AGENT], BROWSER_UA);
+        assert!(!headers.contains_key(H::REFERER));
+        assert!(!headers.contains_key(H::COOKIE));
+    }
+
+    #[test]
+    fn test_catalog_response_guard() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            H::LOCATION,
+            HeaderValue::from_static("https://private.example/?token=secret"),
+        );
+        for status in [
+            StatusCode::MOVED_PERMANENTLY,
+            StatusCode::FOUND,
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PERMANENT_REDIRECT,
+        ] {
+            assert_eq!(
+                check_catalog_response(status, &headers)
+                    .unwrap_err()
+                    .to_string(),
+                "catalog stream redirects unsupported"
+            );
+        }
+        for content_type in ["text/html; charset=utf-8", "application/xhtml+xml"] {
+            headers.insert(H::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            let error = check_catalog_response(StatusCode::OK, &headers)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("direct media URL"));
+            assert!(!error.contains("secret"));
+        }
+        headers.remove(H::CONTENT_TYPE);
+        assert!(check_catalog_response(StatusCode::UNAUTHORIZED, &headers).is_err());
+        assert!(check_catalog_response(StatusCode::FORBIDDEN, &headers).is_err());
+        assert!(check_catalog_response(StatusCode::OK, &headers).is_ok());
+        assert!(check_catalog_response(StatusCode::PARTIAL_CONTENT, &headers).is_ok());
+    }
+
+    #[test]
+    fn test_http_manifest_kind_extensions() {
+        for (url, expected) in [
+            (
+                "https://example.com/live.M3U8?token=abc#frag",
+                Some(HttpManifestKind::Hls),
+            ),
+            (
+                "http://example.com/live.MPD?token=abc",
+                Some(HttpManifestKind::Dash),
+            ),
+            ("https://example.com/video.mp4?file=live.m3u8", None),
+            ("https://example.com/video.mkv", None),
+            ("https://example.com/channels.m3u", None),
+            ("https://example.com/live.m3u8.backup", None),
+        ] {
+            assert_eq!(
+                http_manifest_kind(url, url, &HeaderMap::new()),
+                expected,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_http_manifest_kind_content_types() {
+        let url = "https://example.com/play?token=abc";
+        for (content_type, expected) in [
+            ("application/vnd.apple.mpegurl", Some(HttpManifestKind::Hls)),
+            (
+                "Application/X-MpegURL; charset=utf-8",
+                Some(HttpManifestKind::Hls),
+            ),
+            (
+                "application/dash+xml; charset=UTF-8",
+                Some(HttpManifestKind::Dash),
+            ),
+            ("video/mp4", None),
+            ("application/octet-stream", None),
+            ("audio/mpegurl", None),
+            ("application/dash+xml-fake", None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(H::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            assert_eq!(
+                http_manifest_kind(url, url, &headers),
+                expected,
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_http_manifest_kind_redirects_and_protocols() {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            http_manifest_kind(
+                "https://example.com/play",
+                "https://cdn.example.com/live.m3u8?token=abc",
+                &headers
+            ),
+            Some(HttpManifestKind::Hls)
+        );
+        assert_eq!(
+            http_manifest_kind(
+                "https://example.com/live.mpd?token=abc",
+                "https://cdn.example.com/play",
+                &headers
+            ),
+            Some(HttpManifestKind::Dash)
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            H::CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.apple.mpegurl"),
+        );
+        for url in [
+            "file:///tmp/live.m3u8",
+            "ftp://example.com/live.m3u8",
+            "data:application/vnd.apple.mpegurl,test",
+            "not a URL",
+        ] {
+            assert_eq!(
+                http_manifest_kind(url, "https://example.com/live.m3u8", &headers),
+                None
+            );
+            assert_eq!(
+                http_manifest_kind("https://example.com/live.m3u8", url, &headers),
+                None
+            );
+        }
+        headers.insert(
+            H::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        assert_eq!(
+            http_manifest_kind(
+                "https://example.com/live.m3u8",
+                "https://example.com/login",
+                &headers
+            ),
+            None
+        );
+    }
 
     #[test]
     fn test_parse_range() {

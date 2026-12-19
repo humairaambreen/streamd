@@ -1302,6 +1302,44 @@ fn estimate_slice_voice_features(mono: &[f32], sr: u32) -> (f32, f32, f32) {
 /// - 100 ms soft-consonant padding prevents clipping start/end words
 /// - Never slices mid-word on fast speakers: splits long runs at the lowest-energy acoustic valley
 /// - Detects sharp sustained pitch jumps (e.g. 2 people arguing back-to-back) and splits them cleanly!
+/// Speech probability per 32 ms window from the Silero VAD model (16 kHz mono input).
+/// `None` when the model isn't installed or can't run, so callers fall back to the energy gate.
+fn silero_speech_probs(mono: &[f32]) -> Option<Vec<f32>> {
+    const WIN: usize = 512;
+    const CTX: usize = 64;
+    let models = crate::ai::ai_models_dir();
+    let path = models.join("silero_vad.onnx");
+    if !path.is_file() || init_ort(&models).is_err() {
+        return None;
+    }
+    let mut sess = build_accel_session_opt(&path, 1, GraphOptimizationLevel::Level3).ok()?;
+    let mut state = Array3::<f32>::zeros((2, 1, 128));
+    let mut context = vec![0f32; CTX];
+    let mut probs = Vec::with_capacity(mono.len() / WIN + 1);
+    for chunk in mono.chunks(WIN) {
+        let mut frame = Vec::with_capacity(CTX + WIN);
+        frame.extend_from_slice(&context);
+        frame.extend_from_slice(chunk);
+        frame.resize(CTX + WIN, 0.0);
+        context = frame[frame.len() - CTX..].to_vec();
+        let input = Array2::from_shape_vec((1, CTX + WIN), frame).ok()?;
+        let out = sess
+            .run(ort::inputs![
+                "input" => Tensor::from_array(input).ok()?,
+                "state" => Tensor::from_array(state.clone()).ok()?,
+                "sr" => Tensor::from_array(ndarray::arr0(16_000i64)).ok()?,
+            ])
+            .ok()?;
+        let (_, p) = out["output"].try_extract_tensor::<f32>().ok()?;
+        probs.push(*p.first()?);
+        let (sh, sd) = out["stateN"].try_extract_tensor::<f32>().ok()?;
+        if sh.len() == 3 {
+            state = Array3::from_shape_vec((sh[0] as usize, sh[1] as usize, sh[2] as usize), sd.to_vec()).ok()?;
+        }
+    }
+    Some(probs)
+}
+
 pub fn detect_vocal_turns(wav_path: &Path) -> Result<Vec<VocalTurn>> {
     let (sr, ch, samples) = read_wav_f32(wav_path)?;
     if sr < 8_000 || samples.is_empty() {
@@ -1342,10 +1380,31 @@ pub fn detect_vocal_turns(wav_path: &Path) -> Result<Vec<VocalTurn>> {
     let start_thresh = (p15 * 2.4).max(0.011).min(p90 * 0.35);
     let cont_thresh = (start_thresh * 0.65).max(0.006);
 
-    // Hysteresis speech activity mask
+    // Speech activity mask. A trained detector hears speech through noise and music, where a
+    // loudness gate drops quiet words and lines. The energy gate remains as the fallback.
     let mut active = vec![false; n_frames];
+    let silero = if sr == 16_000 { silero_speech_probs(&mono) } else { None };
     let mut in_sp = false;
+    if let Some(pr) = &silero {
+        for f in 0..n_frames {
+            let t = f as f32 * 0.02 + 0.01;
+            let p = pr.get((t / 0.032) as usize).copied().unwrap_or(0.0);
+            if !in_sp {
+                if p >= 0.35 {
+                    in_sp = true;
+                    active[f] = true;
+                }
+            } else if p >= 0.2 {
+                active[f] = true;
+            } else {
+                in_sp = false;
+            }
+        }
+    }
     for f in 0..n_frames {
+        if silero.is_some() {
+            break;
+        }
         if !in_sp {
             if frame_rms[f] >= start_thresh {
                 in_sp = true;
@@ -1481,4 +1540,22 @@ pub fn detect_vocal_turns(wav_path: &Path) -> Result<Vec<VocalTurn>> {
         });
     }
     Ok(turns)
+}
+
+#[cfg(test)]
+mod vad_tests {
+    use super::*;
+
+    /// `VAD_SAMPLE=/path/16k_mono.wav cargo test vad_turns_on_file -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn vad_turns_on_file() {
+        let p = std::env::var("VAD_SAMPLE").expect("set VAD_SAMPLE");
+        let turns = detect_vocal_turns(Path::new(&p)).unwrap();
+        for t in &turns {
+            eprintln!("{:6.2} - {:6.2}  f0 {:5.0}", t.start, t.end, t.f0_hz);
+        }
+        eprintln!("{} turns", turns.len());
+        assert!(!turns.is_empty());
+    }
 }

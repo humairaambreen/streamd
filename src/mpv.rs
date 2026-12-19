@@ -104,6 +104,8 @@ pub struct ChapterInfo {
 pub struct PlayerSnapshot {
     pub position: f64,
     pub duration: f64,
+    /// True for live HLS/DASH feeds, whose "duration" is only the growing seekable window.
+    pub is_live: bool,
     pub paused: bool,
     pub buffering: bool,
     pub volume: f64,
@@ -306,7 +308,19 @@ unsafe extern "C" fn gl_get_proc_addr(ctx: *mut c_void, name: *const c_char) -> 
     f(cstr) as *mut c_void
 }
 
+/// Detects live manifests. mpv exposes no live flag, but for a live HLS/DASH feed
+/// `duration` is just the seekable window and keeps growing while a VOD manifest's
+/// stays constant, so growth across samples latches `live` until the next load.
+#[derive(Default)]
+struct LiveProbe {
+    last_dur: f64,
+    last_at: Option<std::time::Instant>,
+    growth_events: u32,
+    live: bool,
+}
+
 pub struct MpvPlayer {
+    live_probe: Mutex<LiveProbe>,
     api: MpvApi,
     handle: *mut c_void,
     render_ctx: Mutex<*mut c_void>,
@@ -423,6 +437,7 @@ impl MpvPlayer {
         }
 
         Ok(Arc::new(Self {
+            live_probe: Mutex::new(LiveProbe::default()),
             api,
             handle,
             render_ctx: Mutex::new(render_ctx),
@@ -501,6 +516,8 @@ impl MpvPlayer {
             (self.api.set_option_string)(self.handle, ck.as_ptr(), cv.as_ptr());
         }
         self.set_flag("pause", false);
+        *self.live_probe.lock().unwrap() = LiveProbe::default();
+        self.set_cache_pause_wait("0.5");
         self.cmd_async(&["loadfile", url, "replace"]);
     }
 
@@ -875,9 +892,12 @@ impl MpvPlayer {
             .unwrap_or_default();
         let active_chapter = self.get_int64("chapter");
 
+        let duration = self.get_double("duration").max(0.0);
+        let is_live = self.update_live_probe(duration);
         PlayerSnapshot {
             position: self.get_double("time-pos").max(0.0),
-            duration: self.get_double("duration").max(0.0),
+            duration,
+            is_live,
             paused: self.get_flag("pause"),
             buffering: self.get_flag("paused-for-cache"),
             volume: self.get_double("volume"),
@@ -935,6 +955,51 @@ impl MpvPlayer {
             chapters,
             active_chapter,
         }
+    }
+
+    fn set_cache_pause_wait(&self, secs: &str) {
+        let ck = CString::new("cache-pause-wait").unwrap();
+        let cv = CString::new(secs).unwrap();
+        unsafe {
+            (self.api.set_option_string)(self.handle, ck.as_ptr(), cv.as_ptr());
+        }
+    }
+
+    fn update_live_probe(&self, duration: f64) -> bool {
+        let mut probe = self.live_probe.lock().unwrap();
+        if probe.live {
+            return true;
+        }
+        if duration <= 0.0 {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        match probe.last_at {
+            None => {
+                probe.last_dur = duration;
+                probe.last_at = Some(now);
+            }
+            Some(at) if now.duration_since(at).as_secs_f64() >= 1.0 => {
+                let grew = duration - probe.last_dur > 0.5;
+                probe.last_dur = duration;
+                probe.last_at = Some(now);
+                if grew
+                    && self
+                        .get_string("file-format")
+                        .is_some_and(|f| f.contains("hls") || f.contains("dash"))
+                {
+                    probe.growth_events += 1;
+                    probe.live = probe.growth_events >= 2;
+                    if probe.live {
+                        // A live edge only ever has a few seconds buffered; resuming after
+                        // 0.5s makes playback stutter (pause/play every moment).
+                        self.set_cache_pause_wait("4");
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        probe.live
     }
 
     pub fn destroy(&self) {

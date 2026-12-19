@@ -464,4 +464,86 @@ Gate: commercial/legal/security sign-off, measured reliability and sustainable m
 5. Trial funding limit, prepaid versus subscription credits, supported countries and payment provider?
 6. Is the first AI release offline/asynchronous only, or is a measured near-live mode truly required?
 
-No dashboard, billing integration, hosted GPU service, new API key or default-app fix has been implemented by this planning task. Next recommended implementation slice: **Phase 1 default-open/Back behavior**, followed by a reproducible AI quality benchmark before selling Cloud tiers.
+No dashboard, billing integration, hosted GPU service, new API key or default-app fix was implemented by the initial planning task. The follow-up changes below address specific dubbing/cache and stream-routing defects, not all phases above.
+
+## 12. Follow-up: reliable caching, current codecs, channels and identity
+
+### Implemented after the initial checkpoint
+
+- Background dubbing selects the original HTTP source instead of relying on a playback-session loopback URL that disappears when switching media. This is not a persistent offline source snapshot: expiring links, authentication headers and provider outages can still fail.
+- Restart scans the whole zero-based chunk grid, preserving earlier completed chunks instead of rebuilding only from the new playhead onward. Missing sections are prioritized from the initial playhead forward, then earlier holes. Seek-driven reprioritization remains future work.
+- Cached chunks are checked for duration, audio stream and decode success. Splicing keeps absolute time, inserting silence for uncovered gaps instead of concatenating later dialogue into the wrong time position. Only contiguous coverage is advertised as ready.
+- Successful output has an atomically published per-source/language manifest. Per-video in-memory results survive another job starting; disk results can be looked up at the saved resume position on a background thread and reattached on reopening. Outside known cached coverage, inactive-job playback switches back to original audio rather than claiming silence is a dub.
+- Speaker IDs, pitch and centroid metadata persist alongside reference clips. Encoded Chatterbox prompt tensors persist with reference-content and model-artifact identity checks; invalid/corrupt entries fall back to encoding. This avoids unnecessary reference encoding, **not speech generation for new text**. Model sessions still load, and actor identification remains heuristic, not robust diarization.
+- In-process per-cache-directory ownership prevents a cancelled/restarted worker from writing the same job's files concurrently. There is no cross-process worker lock or multi-job durable scheduler yet.
+- Background status is visible while watching a different video, with actual completed/total cached-section counts and current stage; background failures produce a message instead of disappearing silently.
+- HTTP manifest candidates (HLS/M3U8 and DASH by URL path/MIME) bypass the finite-file cache so the native engine keeps original URL context. Generic M3U catalogs, extensionless generic-MIME manifests, scoped authentication-header forwarding and live playback integration tests are still outstanding.
+
+Cache limitations: existing v11 chunk keys still omit original-audio bleed and exact model/prompt settings; local path identity is not a content fingerprint. Reuse may mix previously selected backend output. Do not claim settings-correct regeneration until a versioned configuration/source identity and explicit migration policy are implemented. Disk lookup validates by decoding and can consume CPU, although it is off the UI thread. Old outputs are retained; automatic eviction/size limits remain future work. Voice-prompt model identity uses artifact sizes/mtimes plus manifest hashes, not authenticated full weight hashing. These are cache invalidation checks, not security signatures.
+
+Validation of these code changes includes synthetic local-audio/cache tests, not proof of natural Hindi or stable actor identity in a film. A real media-switch/restart listening test is still required.
+
+### Latest FFmpeg: can Streamd stay newer than VLC?
+
+Yes, Streamd can ship an independently updated media stack. The official [FFmpeg download page](https://ffmpeg.org/download.html), fetched 2026-11-30, lists **9.1**, released November 20, as the latest 9.1 stable release. Local commands in this workspace report:
+
+- `ffmpeg -version`: **9.1**.
+- `mpv --version`: **0.42.0**, compiled against FFmpeg 9.0.2 and reporting **9.1 runtime** libraries.
+
+This shows that the local system already has a recent runtime; it does not establish which library the desktop loader selects from a packaged build, what every release contains, or which VLC builds use which version. Do not advertise that VLC categorically lacks these codecs without testing a specific VLC artifact.
+
+Two independent update tracks are required:
+
+1. **Playback:** libmpv plus its matched libavcodec/libavformat/libavutil and other dependency closure. Major ABI changes require a matching rebuild; never download arbitrary latest shared libraries into an old bundle.
+2. **AI/utility tools:** separate `ffmpeg`, `ffprobe` and yt-dlp executables, resolved from a controlled application/runtime directory rather than assuming PATH.
+
+Proposed updater: stable channel by default, opt-in preview; signed versioned platform manifests with hashes, exact sources/build flags/licenses; staged download and capability/ABI checks; atomic activation only after playback/model jobs release the old runtime; rollback on smoke-test failure. Test common codecs, hardware acceleration, subtitles, HLS/DASH, malformed media and dubbing output compatibility. No executable auto-updater was added in this change.
+
+To outperform VLC, prioritize measurable reliability, navigation, accessibility, efficient resource use and dubbing quality. A newer FFmpeg version alone neither provides channel browsing nor guarantees better playback.
+
+### Why a URL can produce hundreds of channels
+
+A provider's URL often returns an **M3U/IPTV channel catalog**: metadata plus one stream URL per channel. VLC displays that list. It is not discovering all TV channels from any arbitrary URL. A stream may require a paid account/valid credentials, may expire, or may be geo-restricted. Support authorized sources; do not embed unlicensed paid-channel lists or promise DRM bypass.
+
+Do not conflate:
+
+- M3U/M3U8 catalog: independent channels, optional `tvg-id`, `tvg-name`, `tvg-logo`, `group-title` and per-source header directives.
+- HLS master: variants of one stream.
+- HLS media playlist: segments of one stream.
+- XMLTV: programme-guide metadata, not the stream itself.
+- Provider-specific login/API: a separate integration, not generic URL magic.
+
+Channel-browser implementation slice (not implemented yet):
+
+1. Add **Open playlist / Add channel source** alongside ordinary URL open.
+2. Fetch bounded content with timeout, entry/size limits, cancellation and correct final redirect URL handling; do not classify solely by `.m3u8`.
+3. Parse catalogs into a separate remote-source/channel model, resolve relative URLs, retain display names/groups and sanitize metadata. Do not turn HLS segments/variants into TV channels.
+4. Searchable group/channel list, favourites, recent channels, source refresh and actionable offline/authentication errors; clicking opens a single channel directly in the player.
+5. Pass explicitly allowed per-source headers to the native engine and clear them between sources; do not execute arbitrary playlist-provided backend options. Warn before allowing private-network targets and never allow a remote catalog to open arbitrary local files.
+6. Optional EPG/XMLTV and catch-up support only after playback/navigation is reliable. Parse XML safely and bound decompression/download sizes. Protect credential-bearing source URLs in storage, logs, thumbnails and telemetry.
+7. Tests with an authorized sample catalog, relative URLs, a live HLS master/media playlist, redirects, expired credentials, malformed entries, 1,000+ channels and source deletion.
+
+### Rebranding direction (decision pending)
+
+The product is becoming a **native media workspace**: local images/audio/video, network playback, channels, language tracks and optional AI tools. Avoid a name that promises only streaming or only dubbing.
+
+Unscreened creative candidates:
+
+| Candidate | Direction |
+|---|---|
+| **Veyra** | Broad, premium media identity; room for future tools |
+| **Orvia** | Neutral umbrella for playback, library and language features |
+| **Framefold** | More descriptive: bring diverse media into one workspace |
+| **Scenra** | Scene/media-oriented, without tying the app to one AI model |
+
+These are ideas, **not trademark/domain/app-store availability claims**. Check relevant trademarks, search conflicts, package/repository names, domains and pronunciation in target languages before choosing.
+
+Do not rename bundle IDs, data directories or signing identity casually. A rebrand must migrate existing library paths, models, dub manifests, credentials, file associations, deep links and update trust without deleting user data or downloading models again. Keep stable internal IDs where practical; change display name first, then perform an explicit tested migration if internal names must change. No rename was performed in this follow-up.
+
+## 13. Remote Sources v1 implementation follow-up
+
+The previously proposed channel/catalog import now has an initial implementation: `src/sources.rs` plus Home **Add source**, persistent source folders, existing global title/group search and per-folder **Refresh**. It supports bounded public-HTTPS M3U catalogs and a strict static JSON v1 schema. Matching media URLs keep playback progress. It does not recursively crawl sub-catalogs or integrate arbitrary provider APIs.
+
+See [REMOTE_SOURCES.md](REMOTE_SOURCES.md) for the exact hosting schema, import limits, user workflow and threat model. HTTPS/public-IP validation and DNS-pinned fetching are implemented for the source path. Native manifest subrequests remain outside complete policy enforcement; do not advertise the feature as fully sandboxed or tracker-free. Neither uBlock Origin nor adblock-rust has been added. URLs still use the existing unencrypted local library storage, so secret-bearing links are not appropriate until credential storage is implemented.
+
+The inspected Vidy homepage documents an iframe player and explicitly no catalog; it is not integrated as a native source. Prefer documented M3U/JSON or authorized media-server APIs rather than executing site scripts/extracting undocumented streams. Next security milestone is enforcement over native nested requests plus credentials isolation, followed by native filter-list integration with audited licenses. Source-specific authentication, LAN permission, nested folders, pagination, artwork and programme guides remain future work.

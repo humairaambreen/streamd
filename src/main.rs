@@ -1,8 +1,12 @@
 mod ai;
+mod ai_hub;
+mod ai_settings;
 mod blur;
 mod engine;
 mod mpv;
 mod onnx_ai;
+mod sources;
+mod vault;
 
 use blur::GpuBlur;
 
@@ -38,6 +42,37 @@ fn ease_in_out_cubic(t: f32) -> f32 {
     } else {
         1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
     }
+}
+
+fn media_clock(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn merged_cached_sections(chunks: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut ranges = chunks.to_vec();
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut().filter(|r| start <= r.1 + 0.01) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn cached_section_label(chunks: &[(f64, f64)]) -> String {
+    let merged = merged_cached_sections(chunks);
+    let count = merged.len();
+    merged
+        .iter()
+        .take(3)
+        .map(|(start, end)| format!("{}–{}", media_clock(*start), media_clock(*end)))
+        .chain((count > 3).then_some("…".to_owned()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn smoothstep(t: f32) -> f32 {
@@ -1179,6 +1214,116 @@ fn draw_chevron_right(p: &egui::Painter, r: Rect, col: Color32) {
     );
 }
 
+/// Edit distance, capped: returns `cap + 1` as soon as the distance must exceed `cap`.
+fn edit_distance_capped(a: &[char], b: &[char], cap: usize) -> usize {
+    if a.len().abs_diff(b.len()) > cap {
+        return cap + 1;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, &ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        let mut row_min = cur[0];
+        for (j, &cb) in b.iter().enumerate() {
+            let v = (prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+            row_min = row_min.min(v);
+            cur.push(v);
+        }
+        if row_min > cap {
+            return cap + 1;
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Fuzzy match of `query` against a file name. Returns a score (lower is better) or `None`.
+/// Every query word has to match some word of the name: exactly, as a prefix or substring,
+/// with one or two typos, or as an in-order abbreviation ("cnet" → "cartoon network").
+fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
+    let norm = |t: &str| -> Vec<Vec<char>> {
+        t.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.chars().collect())
+            .collect()
+    };
+    let (nw, qw) = (norm(name), norm(query));
+    if qw.is_empty() {
+        return None;
+    }
+    let flat_name: String = nw.iter().map(|w| w.iter().collect::<String>()).collect::<Vec<_>>().join(" ");
+    let flat_q: String = qw.iter().map(|w| w.iter().collect::<String>()).collect::<Vec<_>>().join(" ");
+    if flat_name.contains(&flat_q) {
+        return Some(if flat_name.starts_with(&flat_q) { 0 } else { 1 });
+    }
+    let mut total = 2u32;
+    for q in &qw {
+        let mut best: Option<u32> = None;
+        for w in &nw {
+            let wstr: String = w.iter().collect();
+            let qstr: String = q.iter().collect();
+            let sc = if wstr == qstr {
+                0
+            } else if wstr.starts_with(&qstr) {
+                1
+            } else if wstr.contains(&qstr) {
+                2
+            } else {
+                let cap = match q.len() {
+                    0..=3 => 0,
+                    4..=6 => 1,
+                    _ => 2,
+                };
+                let pre = &w[..w.len().min(q.len() + cap)];
+                let d = edit_distance_capped(q, w, cap).min(edit_distance_capped(q, pre, cap));
+                if cap > 0 && d <= cap {
+                    3 + d as u32
+                } else {
+                    continue;
+                }
+            };
+            best = Some(best.map_or(sc, |b| b.min(sc)));
+        }
+        match best {
+            Some(b) => total += b,
+            None => {
+                // Abbreviation: the query letters appear in order inside the whole name.
+                if q.len() >= 3 {
+                    let mut it = flat_name.chars();
+                    if q.iter().all(|qc| it.any(|nc| nc == *qc)) {
+                        total += 8;
+                        continue;
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Library search across the root and every folder, best matches first.
+fn search_library(library: &[LibraryItem], query: &str) -> Vec<LibraryItem> {
+    let mut hits: Vec<(u32, usize, LibraryItem)> = Vec::new();
+    let mut order = 0usize;
+    for it in library {
+        if it.kind != MediaKind::Folder {
+            if let Some(sc) = fuzzy_score(&it.name, query) {
+                hits.push((sc, order, it.clone()));
+                order += 1;
+            }
+        }
+        for ch in &it.children {
+            if let Some(sc) = fuzzy_score(&ch.name, query) {
+                hits.push((sc, order, ch.clone()));
+                order += 1;
+            }
+        }
+    }
+    hits.sort_by_key(|(sc, o, _)| (*sc, *o));
+    hits.into_iter().map(|(_, _, it)| it).collect()
+}
+
 fn draw_search(p: &egui::Painter, r: Rect, col: Color32) {
     let c = r.center() - Vec2::new(1.5, 1.5);
     let st = Stroke::new(1.5_f32, col);
@@ -2173,6 +2318,8 @@ struct SavedItem {
     last_idx: usize,
     #[serde(default)]
     children: Vec<SavedItem>,
+    #[serde(default)]
+    catalog_origin: bool,
 }
 
 fn library_state_path() -> PathBuf {
@@ -2261,6 +2408,7 @@ struct LibraryItem {
     poster_thumb: Option<TextureHandle>, // shown when card is on side peek (or folder cover)
     resume_thumb: Option<TextureHandle>, // exact paused frame shown when card is focused in center
     children: Vec<LibraryItem>, // isolated items when kind == MediaKind::Folder
+    catalog_origin: bool,
 }
 
 impl LibraryItem {
@@ -2274,6 +2422,7 @@ impl LibraryItem {
             duration: self.duration,
             last_idx: self.last_idx,
             children: self.children.iter().map(Self::to_saved).collect(),
+            catalog_origin: self.catalog_origin,
         }
     }
 
@@ -2289,6 +2438,7 @@ impl LibraryItem {
             poster_thumb: None,
             resume_thumb: None,
             children: s.children.into_iter().map(Self::from_saved).collect(),
+            catalog_origin: s.catalog_origin,
         }
     }
 }
@@ -2344,6 +2494,7 @@ struct StreamdApp {
     seed_file: Option<PathBuf>,
     opening: bool,
     open_rx: Option<mpsc::Receiver<anyhow::Result<SessionMeta>>>,
+    source_rx: Option<mpsc::Receiver<anyhow::Result<sources::Catalog>>>,
     offline_save_rx: Option<mpsc::Receiver<Result<f32, String>>>,
     offline_save_pct: Option<f32>,
     err_msg: String,
@@ -2384,9 +2535,12 @@ struct StreamdApp {
     ai: ai::AiManager,
     ai_modal_open: bool,
     ai_modal_t: f32,
+    hub: ai_hub::HubState,
     active_dub_start: f64,
     active_dub_end: f64,
-    pending_dub: Option<(PathBuf, f64)>,
+    pending_dub: Option<(PathBuf, f64, f64)>,
+    cached_dub_rx: Option<mpsc::Receiver<(String, Option<(PathBuf, f64, f64)>)>>,
+    pending_cached_dub: Option<(PathBuf, f64, f64)>,
     load_overlay_t: f32,
     dub_overlay_t: f32,
     dub_waiting_pause: bool,
@@ -2547,6 +2701,7 @@ impl StreamdApp {
             seed_file: None,
             opening: false,
             open_rx: None,
+            source_rx: None,
             offline_save_rx: None,
             offline_save_pct: None,
             err_msg: String::new(),
@@ -2587,9 +2742,12 @@ impl StreamdApp {
             ai: ai::AiManager::new(),
             ai_modal_open: false,
             ai_modal_t: 0.0,
+            hub: ai_hub::HubState::default(),
             active_dub_start: 0.0,
             active_dub_end: 0.0,
             pending_dub: None,
+            cached_dub_rx: None,
+            pending_cached_dub: None,
             load_overlay_t: 0.0,
             dub_overlay_t: 0.0,
             dub_waiting_pause: false,
@@ -2703,19 +2861,34 @@ impl StreamdApp {
 
     fn save_library(&self) {
         let saved: Vec<SavedItem> = self.library.iter().map(LibraryItem::to_saved).collect();
-        if let Ok(json) = serde_json::to_string_pretty(&saved) {
-            let _ = std::fs::write(library_state_path(), json);
+        if let Ok(json) = serde_json::to_vec(&saved) {
+            let plain = library_state_path();
+            let dir = plain.parent().map(PathBuf::from).unwrap_or_default();
+            if vault::seal_to_file(&dir, &plain.with_extension("sealed"), &json).is_ok() {
+                let _ = std::fs::remove_file(&plain);
+            } else {
+                let _ = std::fs::write(&plain, json);
+            }
         }
     }
 
     fn load_library(&mut self, ctx: &egui::Context) {
-        let Ok(raw) = std::fs::read_to_string(library_state_path()) else {
+        let plain = library_state_path();
+        let dir = plain.parent().map(PathBuf::from).unwrap_or_default();
+        let raw = vault::open_file(&dir, &plain.with_extension("sealed"))
+            .ok()
+            .or_else(|| std::fs::read(&plain).ok());
+        let Some(raw) = raw else {
             return;
         };
-        let Ok(saved) = serde_json::from_str::<Vec<SavedItem>>(&raw) else {
+        let Ok(saved) = serde_json::from_slice::<Vec<SavedItem>>(&raw) else {
             return;
         };
         self.library = saved.into_iter().map(LibraryItem::from_saved).collect();
+        if plain.exists() {
+            // Older plaintext copy: seal it now that the items are loaded.
+            self.save_library();
+        }
         // Lazily hydrate thumbnails for restored local files & folders on background threads
         let snapshot = self.library.clone();
         for item in snapshot {
@@ -2845,13 +3018,19 @@ impl StreamdApp {
                 });
                 if has_p_cache {
                     // For YouTube items, ensure we have the official cover thumbnail (upgrades any old mid-video capture!)
-                    if !it.is_local && engine::extract_youtube_id(&it.source).is_some() {
+                    if !it.is_local
+                        && !it.catalog_origin
+                        && engine::extract_youtube_id(&it.source).is_some()
+                    {
                         self.spawn_youtube_poster(it.source.clone(), ctx);
                     }
                     continue;
                 }
             }
-            if !it.is_local && engine::extract_youtube_id(&it.source).is_some() {
+            if !it.is_local
+                && !it.catalog_origin
+                && engine::extract_youtube_id(&it.source).is_some()
+            {
                 self.spawn_youtube_poster(it.source.clone(), ctx);
                 continue;
             }
@@ -3021,6 +3200,7 @@ impl StreamdApp {
                 poster_thumb: None,
                 resume_thumb: None,
                 children: Vec::new(),
+                catalog_origin: false,
             });
             if children.len() <= 12 {
                 if kind == MediaKind::Photo {
@@ -3071,6 +3251,7 @@ impl StreamdApp {
                     poster_thumb: None,
                     resume_thumb: None,
                     children,
+                    catalog_origin: false,
                 },
             );
             self.carousel_target = 1;
@@ -3119,6 +3300,7 @@ impl StreamdApp {
                         name: title.clone(),
                         source: src.clone(),
                         kind: MediaKind::Photo,
+                        catalog_origin: false,
                         is_local: true,
                         position: 0.0,
                         duration: 0.0,
@@ -3280,6 +3462,123 @@ impl StreamdApp {
         }
     }
 
+    fn is_catalog_media(&self, source: &str) -> bool {
+        self.library.iter().any(|item| {
+            (item.catalog_origin && item.source == source)
+                || item
+                    .children
+                    .iter()
+                    .any(|child| child.catalog_origin && child.source == source)
+        })
+    }
+
+    fn start_source_import(&mut self) {
+        if self.source_rx.is_some() || self.opening || self.url.trim().is_empty() {
+            return;
+        }
+        self.err_msg.clear();
+        let url = self.url.trim().to_owned();
+        let (tx, rx) = mpsc::channel();
+        self.source_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(sources::fetch_catalog(&url));
+        });
+    }
+
+    fn add_remote_catalog(&mut self, catalog: sources::Catalog) {
+        if catalog.entries.is_empty() {
+            self.err_msg = "Source has no playable entries.".into();
+            return;
+        }
+        let skipped = catalog.skipped;
+        let previous = self.library.iter().find(|item| {
+            item.catalog_origin
+                && item.kind == MediaKind::Folder
+                && item.source == catalog.source_url
+        });
+        let previous_selected = previous
+            .and_then(|folder| folder.children.get(folder.last_idx))
+            .map(|child| child.source.clone());
+        let old_children: HashMap<_, _> = previous
+            .into_iter()
+            .flat_map(|folder| folder.children.iter())
+            .map(|item| (item.source.clone(), item))
+            .collect();
+        let children: Vec<_> = catalog
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let mut child = old_children
+                    .get(&entry.url)
+                    .map(|item| (*item).clone())
+                    .unwrap_or(LibraryItem {
+                        name: String::new(),
+                        source: entry.url,
+                        kind: MediaKind::Video,
+                        is_local: false,
+                        catalog_origin: true,
+                        position: 0.0,
+                        duration: 0.0,
+                        last_idx: 0,
+                        poster_thumb: None,
+                        resume_thumb: None,
+                        children: Vec::new(),
+                    });
+                child.name = match entry.group {
+                    Some(group) => format!("{group} · {}", entry.name),
+                    None => entry.name,
+                };
+                child
+            })
+            .collect();
+        let last_idx = previous_selected
+            .and_then(|source| children.iter().position(|child| child.source == source))
+            .unwrap_or(0);
+        let count = children.len();
+        let folder = LibraryItem {
+            name: catalog.name,
+            source: catalog.source_url,
+            kind: MediaKind::Folder,
+            is_local: false,
+            catalog_origin: true,
+            position: 0.0,
+            duration: 0.0,
+            last_idx,
+            poster_thumb: None,
+            resume_thumb: None,
+            children,
+        };
+        let index = if let Some(index) = self.library.iter().position(|item| {
+            item.catalog_origin && item.kind == MediaKind::Folder && item.source == folder.source
+        }) {
+            self.library[index] = folder;
+            index
+        } else {
+            self.library.insert(0, folder);
+            0
+        };
+        self.search_open = false;
+        self.search_query.clear();
+        self.active_folder = Some(index);
+        self.carousel_target = index + 1;
+        self.carousel_pos = self.carousel_target as f32;
+        self.folder_carousel_target = last_idx;
+        self.folder_carousel_pos = last_idx as f32;
+        self.folder_entered_at = Instant::now();
+        self.card_menu_idx = None;
+        self.card_menu_visual_idx = None;
+        self.card_menu_t = 0.0;
+        self.save_library();
+        self.home_toast = Some((
+            if skipped > 0 {
+                format!("Source added · {count} items · {skipped} skipped (not public HTTPS)")
+            } else {
+                format!("Source added · {count} items")
+            },
+            Instant::now(),
+        ));
+    }
+
     fn start_open_url(&mut self) {
         if self.opening || self.url.trim().is_empty() {
             return;
@@ -3305,11 +3604,21 @@ impl StreamdApp {
             user_agent: self.user_agent.clone(),
             seed_file: self.seed_file.clone(),
         };
+        let catalog_media = self.is_catalog_media(&req.url);
         let eng = self.engine.clone();
         let (tx, rx) = mpsc::channel();
         self.open_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(eng.open(req));
+            let result = if catalog_media {
+                sources::validate_media_url(&req.url).and_then(|_| {
+                    eng.open_catalog(req).map_err(|_| anyhow::anyhow!(
+                        "Source playback failed. Use a direct HTTPS media URL; website embeds, authentication and stream redirects are unsupported."
+                    ))
+                })
+            } else {
+                eng.open(req)
+            };
+            let _ = tx.send(result);
         });
     }
 
@@ -3501,6 +3810,7 @@ impl StreamdApp {
                     LibraryItem {
                         name: t,
                         source: source.clone(),
+                        catalog_origin: self.is_catalog_media(&source),
                         kind: if is_audio {
                             MediaKind::Audio
                         } else {
@@ -3533,6 +3843,26 @@ impl StreamdApp {
 
         if let Some(mpv) = &self.mpv {
             mpv.load_url_at(&meta.media_url, self.pending_resume_pos);
+        }
+        // Cache inspection may probe/decode audio; keep it off the render thread.
+        let resume_position = self.pending_resume_pos.unwrap_or(0.0).max(0.0);
+        self.pending_cached_dub =
+            self.ai
+                .cached_dubs
+                .get(&source)
+                .cloned()
+                .filter(|(path, start, end)| {
+                    path.is_file() && resume_position >= *start && resume_position < *end
+                });
+        if self.pending_cached_dub.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let request_id = meta.id.clone();
+            let cache_source = source.clone();
+            std::thread::spawn(move || {
+                let cached = ai::lookup_cached_dub_at(&cache_source, resume_position);
+                let _ = tx.send((request_id, cached));
+            });
+            self.cached_dub_rx = Some(rx);
         }
         self.session = Some(meta);
         self.last_mouse_move = Instant::now();
@@ -3648,7 +3978,7 @@ impl StreamdApp {
                     } else if !self.title.is_empty() {
                         item.name = self.title.clone();
                     }
-                    if self.snap.duration > 0.0 {
+                    if self.snap.duration > 0.0 && !self.snap.is_live {
                         item.position = exact_pos.min(self.snap.duration);
                         item.duration = self.snap.duration;
                     }
@@ -3665,7 +3995,7 @@ impl StreamdApp {
                         } else if !self.title.is_empty() {
                             ch.name = self.title.clone();
                         }
-                        if self.snap.duration > 0.0 {
+                        if self.snap.duration > 0.0 && !self.snap.is_live {
                             ch.position = exact_pos.min(self.snap.duration);
                             ch.duration = self.snap.duration;
                         }
@@ -3738,6 +4068,9 @@ impl StreamdApp {
     }
 
     fn destroy_active_session(&mut self) {
+        // Discard pending imports before another media operation changes library context.
+        // The bounded network worker can finish, but its result cannot navigate the new session.
+        self.source_rx = None;
         // Do NOT kill an active AI dubbing job when switching to another video/movie —
         // flip it to background mode so it keeps dubbing smoothly to disk!
         if self.ai.pipeline_rx.is_some() {
@@ -3746,6 +4079,8 @@ impl StreamdApp {
         self.active_dub_start = 0.0;
         self.active_dub_end = 0.0;
         self.pending_dub = None;
+        self.cached_dub_rx = None;
+        self.pending_cached_dub = None;
         self.load_overlay_t = 0.0;
         self.dub_overlay_t = 0.0;
         self.dub_waiting_pause = false;
@@ -3868,6 +4203,18 @@ impl StreamdApp {
     /// Collects keyboard actions inside `ctx.input`, then dispatches viewport commands OUTSIDE
     /// to prevent egui RwLock deadlocks on macOS fullscreen toggles.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Esc must always leave a stuck load, even if a text box (e.g. the URL field the stream
+        // was opened from) still holds keyboard focus. No in-player text field exists before
+        // the media has loaded, so this cannot hijack typing.
+        if self.player_open
+            && (self.load_overlay_t > 0.05 || self.snap.duration <= 0.0)
+            && !self.closing_morph
+            && self.pending_close_since.is_none()
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
+            self.begin_close_morph(ctx);
+            return;
+        }
         if !self.player_open || self.session.is_none() || ctx.wants_keyboard_input() {
             return;
         }
@@ -3933,6 +4280,7 @@ impl StreamdApp {
             }
             if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::L) {
                 if self.snap.duration > 0.0
+                    && !self.snap.is_live
                     && (self.snap.duration - self.snap.position) <= 1.5
                     && self.has_media_queue()
                 {
@@ -4006,7 +4354,7 @@ impl StreamdApp {
                 (Key::Num9, 9),
             ];
             for (k, d) in digits {
-                if i.key_pressed(k) && self.snap.duration > 0.0 {
+                if i.key_pressed(k) && self.snap.duration > 0.0 && !self.snap.is_live {
                     mpv.seek_absolute(self.snap.duration * (d as f64 / 10.0));
                     self.flash(format!("{}%", d * 10));
                     self.last_mouse_move = Instant::now();
@@ -4034,19 +4382,7 @@ impl StreamdApp {
         let in_folder = if in_search { None } else { self.active_folder };
 
         let items_slice: Vec<LibraryItem> = if in_search {
-            let q = self.search_query.trim().to_ascii_lowercase();
-            let mut res = Vec::new();
-            for it in &self.library {
-                if it.kind != MediaKind::Folder && it.name.to_ascii_lowercase().contains(&q) {
-                    res.push(it.clone());
-                }
-                for ch in &it.children {
-                    if ch.name.to_ascii_lowercase().contains(&q) {
-                        res.push(ch.clone());
-                    }
-                }
-            }
-            res
+            search_library(&self.library, self.search_query.trim())
         } else if let Some(fi) = in_folder {
             self.library
                 .get(fi)
@@ -4926,22 +5262,33 @@ impl StreamdApp {
 
         // Build global search matches across root library AND every folder when searching
         let search_matches: Vec<LibraryItem> = if in_search {
-            let q = self.search_query.trim().to_ascii_lowercase();
-            let mut res = Vec::new();
-            for it in &self.library {
-                if it.kind != MediaKind::Folder && it.name.to_ascii_lowercase().contains(&q) {
-                    res.push(it.clone());
-                }
-                for ch in &it.children {
-                    if ch.name.to_ascii_lowercase().contains(&q) {
-                        res.push(ch.clone());
-                    }
-                }
-            }
-            res
+            search_library(&self.library, self.search_query.trim())
         } else {
             Vec::new()
         };
+
+        if in_search && search_matches.is_empty() {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("search_no_results"),
+            ));
+            let q = self.search_query.trim();
+            painter.text(
+                screen.center() - Vec2::new(0.0, 10.0),
+                Align2::CENTER_CENTER,
+                format!("No results for \u{201c}{q}\u{201d}"),
+                FontId::proportional(18.0),
+                Color32::from_gray(205),
+            );
+            painter.text(
+                screen.center() + Vec2::new(0.0, 16.0),
+                Align2::CENTER_CENTER,
+                "Check the spelling or try fewer words",
+                FontId::proportional(13.0),
+                Color32::from_gray(120),
+            );
+        }
 
         let total_cards = if in_search {
             search_matches.len()
@@ -4976,9 +5323,13 @@ impl StreamdApp {
         if total_cards > 0 {
             ctx.input(|i| {
                 if i.key_pressed(Key::Escape) {
-                    if self.ai_modal_open {
+                    if self.hub.open {
+                        // The Engine screen handles Esc itself (drawer first, then the screen).
+                    } else if self.ai_modal_open {
                         self.ai_modal_open = false;
                         self.ai.delete_all_armed = false;
+                    } else if self.source_rx.is_some() {
+                        self.source_rx = None;
                     } else if self.opening {
                         self.opening = false;
                         self.open_rx = None;
@@ -5310,7 +5661,17 @@ impl StreamdApp {
                                     .color(Color32::WHITE),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_btn(ui, Vec2::new(28.0, 28.0), draw_play)
+                                if let Some(source) = in_folder.and_then(|index| self.library.get(index))
+                                    .filter(|folder| folder.catalog_origin).map(|folder| folder.source.clone())
+                                {
+                                    if ui.add_enabled(self.source_rx.is_none(), egui::Button::new("Refresh").frame(false))
+                                        .on_hover_text("Refetch this catalog; matching items retain playback progress")
+                                        .clicked()
+                                    {
+                                        self.url = source;
+                                        self.start_source_import();
+                                    }
+                                } else if icon_btn(ui, Vec2::new(28.0, 28.0), draw_play)
                                     .on_hover_text("Play Slideshow")
                                     .clicked()
                                 {
@@ -5767,7 +6128,16 @@ impl StreamdApp {
                                     {
                                         self.show_hdrs = !self.show_hdrs;
                                     }
-                                    if self.opening {
+                                    if ui.add_enabled(
+                                        self.source_rx.is_none() && !self.url.trim().is_empty(),
+                                        egui::Button::new(egui::RichText::new("Add source").size(12.5).color(ink_opt))
+                                            .frame(false).fill(Color32::TRANSPARENT),
+                                    ).on_hover_text("Import a public HTTPS M3U or JSON catalog. URLs are saved locally, not encrypted. No website scripts or logos are loaded. Native playback is not a security sandbox.")
+                                        .clicked()
+                                    {
+                                        self.start_source_import();
+                                    }
+                                    if self.opening || self.source_rx.is_some() {
                                         ui_twin_trace(ui, &self.blur, 6.0, ink_opt);
                                     }
                                 });
@@ -6476,7 +6846,7 @@ impl StreamdApp {
                     let sa = smoothstep(self.settings_t);
                     let pk_a = smoothstep(self.picker_t);
                     let sw = 272.0;
-                    let sh = 274.0 + 114.0 * pk_a;
+                    let sh = 298.0 + 114.0 * pk_a;
                     let sr = Rect::from_min_size(
                         Pos2::new(rect.right() - 22.0 - sw, rect.bottom() - 56.0 - sh),
                         Vec2::new(sw, sh),
@@ -6826,6 +7196,25 @@ impl StreamdApp {
                                     self.dl_speed_hist.clear();
                                 }
                                 self.ai_modal_open = true;
+                                ctx.request_repaint();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Dubbing setup")
+                                            .size(13.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .frame(false)
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings_open = false;
+                                self.color_picker_target = None;
+                                self.ai.refresh_disk_state();
+                                self.hub.show();
                                 ctx.request_repaint();
                             }
                             if ui
@@ -7238,6 +7627,9 @@ impl StreamdApp {
                     });
                 }
 
+                // Settings → AI Models & Providers (per-stage local/cloud engines, installs, keys).
+                self.draw_ai_hub(ctx, ui, rect, dt);
+
                 // Minimal borderless background AI dubbing indicator on Home (bottom-left)
                 if self.ai.pipeline_rx.is_some()
                     && self.clear_confirm_t < 0.05
@@ -7252,7 +7644,10 @@ impl StreamdApp {
                     let (done_c, tot_c) = self.ai.active_job_progress;
                     let lang_s = self.ai.active_job_lang.as_deref().unwrap_or("");
                     let lbl = if tot_c > 0 {
-                        format!("Dubbing {short_t} ({lang_s}) · {done_c}/{tot_c}")
+                        format!(
+                            "{short_t} ({lang_s}) · {done_c}/{tot_c} sections cached · {}",
+                            self.ai.pipeline_status
+                        )
                     } else if !self.ai.pipeline_status.is_empty() {
                         format!("{short_t} · {}", self.ai.pipeline_status)
                     } else {
@@ -7572,7 +7967,9 @@ impl StreamdApp {
             }
             if let Some(pos) = self.pending_resume_pos {
                 if self.snap.duration > 0.0 {
-                    if (self.snap.position - pos).abs() > 0.25 {
+                    // Only resume inside the playable range. A live feed only exposes a few
+                    // seconds, so a stale saved position would seek past the end and hang.
+                    if (self.snap.position - pos).abs() > 0.25 && pos < self.snap.duration - 1.0 {
                         mpv.seek_absolute(pos);
                     }
                     self.pending_resume_pos = None;
@@ -8121,11 +8518,15 @@ impl StreamdApp {
                             ui.painter().text(
                                 Pos2::new(video_rect.right() - 12.0, video_rect.bottom() - 16.0),
                                 Align2::RIGHT_CENTER,
-                                format!(
-                                    "{} / {}",
-                                    fmt_time_precise(self.snap.position, self.snap.duration),
-                                    fmt_time_precise(self.snap.duration, self.snap.duration)
-                                ),
+                                if self.snap.is_live {
+                                    "LIVE".to_owned()
+                                } else {
+                                    format!(
+                                        "{} / {}",
+                                        fmt_time_precise(self.snap.position, self.snap.duration),
+                                        fmt_time_precise(self.snap.duration, self.snap.duration)
+                                    )
+                                },
                                 FontId::proportional(fs - 1.0),
                                 Color32::from_rgba_unmultiplied(
                                     255,
@@ -8165,15 +8566,6 @@ impl StreamdApp {
                     // Never trap the user on a black loading/failed screen: keep Back accessible
                     // and surface download errors or live loading status once expanded!
                     if exp >= 0.99 && !self.closing_morph && self.pending_close_since.is_none() {
-                        let back_r = Rect::from_min_size(
-                            Pos2::new(full_rect.left() + 20.0, full_rect.top() + 18.0),
-                            Vec2::new(34.0, 34.0),
-                        );
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(back_r), |ui| {
-                            if icon_btn(ui, Vec2::new(34.0, 34.0), draw_back).clicked() {
-                                self.begin_close_morph(ctx);
-                            }
-                        });
                         let err_opt = self
                             .session
                             .as_ref()
@@ -8206,8 +8598,35 @@ impl StreamdApp {
                                 lt,
                                 la,
                             );
+                            if (lt - self.load_counter.started_at) > 12.0 {
+                                ui.painter().text(
+                                    full_rect.center() + Vec2::new(0.0, 74.0),
+                                    Align2::CENTER_CENTER,
+                                    "Still connecting… press Esc to go back",
+                                    FontId::proportional(13.0),
+                                    Color32::from_rgba_unmultiplied(
+                                        255,
+                                        255,
+                                        255,
+                                        (170.0 * la) as u8,
+                                    ),
+                                );
+                            }
                             ctx.request_repaint();
                         }
+                        // Painted last so the frosted loading layer can never hide the way out.
+                        let back_r = Rect::from_min_size(
+                            Pos2::new(full_rect.left() + 20.0, full_rect.top() + 18.0),
+                            Vec2::new(34.0, 34.0),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(back_r), |ui| {
+                            if icon_btn(ui, Vec2::new(34.0, 34.0), draw_back)
+                                .on_hover_text("Back to Home (Esc)")
+                                .clicked()
+                            {
+                                self.begin_close_morph(ctx);
+                            }
+                        });
                     }
                     return;
                 }
@@ -8376,13 +8795,18 @@ impl StreamdApp {
                         Color32::from_rgba_unmultiplied(255, 255, 255, 55),
                     );
                     if self.snap.duration > 0.0 {
-                        let pct = (self.snap.position / self.snap.duration).clamp(0.0, 1.0) as f32;
+                        let pct = if self.snap.is_live {
+                            1.0
+                        } else {
+                            (self.snap.position / self.snap.duration).clamp(0.0, 1.0) as f32
+                        };
                         ui.painter().rect_filled(
                             Rect::from_min_size(rail.min, Vec2::new(rail.width() * pct, 3.0)),
                             CornerRadius::ZERO,
                             Color32::WHITE,
                         );
                         if (sb_resp.clicked() || sb_resp.dragged())
+                            && !self.snap.is_live
                             && sb_resp.interact_pointer_pos().is_some()
                         {
                             let px = sb_resp.interact_pointer_pos().unwrap().x;
@@ -8468,7 +8892,15 @@ impl StreamdApp {
                         FontId::proportional(title_size),
                         Color32::from_rgba_unmultiplied(255, 255, 255, a_hi),
                     );
-                    if self.snap.duration > 0.0 {
+                    if self.snap.is_live {
+                        p.text(
+                            Pos2::new(lx, cy + 48.0),
+                            Align2::LEFT_CENTER,
+                            "LIVE",
+                            FontId::proportional(14.0),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, a_mid),
+                        );
+                    } else if self.snap.duration > 0.0 {
                         let rem = fmt_remaining((self.snap.duration - self.snap.position).max(0.0));
                         p.text(
                             Pos2::new(lx, cy + 48.0),
@@ -8599,7 +9031,9 @@ impl StreamdApp {
                         ctx.request_repaint();
                     }
 
-                    let pct = if self.snap.duration > 0.0 {
+                    let pct = if self.snap.is_live {
+                        1.0
+                    } else if self.snap.duration > 0.0 {
                         (self.snap.position / self.snap.duration).clamp(0.0, 1.0) as f32
                     } else {
                         0.0
@@ -8630,7 +9064,10 @@ impl StreamdApp {
                         }
                     }
 
-                    if (scrub_resp.clicked() || scrub_resp.dragged()) && self.snap.duration > 0.0 {
+                    if (scrub_resp.clicked() || scrub_resp.dragged())
+                        && self.snap.duration > 0.0
+                        && !self.snap.is_live
+                    {
                         if let Some(pos) = scrub_resp.interact_pointer_pos() {
                             let p_norm =
                                 ((pos.x - scrub_rect.left()) / scrub_rect.width()).clamp(0.0, 1.0);
@@ -8641,13 +9078,13 @@ impl StreamdApp {
                     }
 
                     // Hover preview
-                    let hover_target = if hovering_scrub && self.snap.duration > 0.0 {
+                    let hover_target = if hovering_scrub && self.snap.duration > 0.0 && !self.snap.is_live {
                         1.0
                     } else {
                         0.0
                     };
                     self.hover_t += (hover_target - self.hover_t) * (dt * 16.0).min(1.0);
-                    if hovering_scrub && self.snap.duration > 0.0 {
+                    if hovering_scrub && self.snap.duration > 0.0 && !self.snap.is_live {
                         if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
                             let p_norm =
                                 ((pos.x - scrub_rect.left()) / scrub_rect.width()).clamp(0.0, 1.0);
@@ -8881,11 +9318,15 @@ impl StreamdApp {
                             }
 
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{} / {}",
-                                    fmt_time_precise(self.snap.position, self.snap.duration),
-                                    fmt_time_precise(self.snap.duration, self.snap.duration)
-                                ))
+                                egui::RichText::new(if self.snap.is_live {
+                                    "LIVE".to_owned()
+                                } else {
+                                    format!(
+                                        "{} / {}",
+                                        fmt_time_precise(self.snap.position, self.snap.duration),
+                                        fmt_time_precise(self.snap.duration, self.snap.duration)
+                                    )
+                                })
                                 .size(12.5)
                                 .color(Color32::from_rgba_unmultiplied(255, 255, 255, 195)),
                             );
@@ -8929,7 +9370,13 @@ impl StreamdApp {
                 let oe = expo_out(self.opts_t);
                 if oe > 0.01 {
                     let ow = 316.0;
-                    let oh = 286.0;
+                    // The Audio tab carries the dubbing controls; give it room so the primary
+                    // action is never scrolled out of sight.
+                    let oh = if self.opt_tab == OptTab::Audio && !self.is_audio_session {
+                        392.0
+                    } else {
+                        286.0
+                    };
                     let ox = full_rect.right() - 22.0 - ow;
                     let oy = full_rect.bottom() - 68.0 - oh + (1.0 - oe) * 10.0;
                     let orect = Rect::from_min_size(Pos2::new(ox, oy), Vec2::new(ow, oh));
@@ -8938,7 +9385,7 @@ impl StreamdApp {
                         ui.painter(),
                         &self.blur,
                         orect,
-                        [0.05, 0.05, 0.06, 0.62],
+                        [0.05, 0.05, 0.06, 0.84],
                         oe,
                         false,
                     );
@@ -9170,7 +9617,7 @@ impl StreamdApp {
                                                 }
                                                 let (l_code, l_name) =
                                                     ai::TARGET_LANGUAGES[self.ai.target_lang_idx];
-                                                if self.ai.has_asr() && self.ai.has_voice_cloner() {
+                                                if self.ai.has_asr() && self.ai.has_tts() {
                                                     if ui
                                                         .add_sized(
                                                             Vec2::new(row_w, 28.0),
@@ -10772,6 +11219,36 @@ impl StreamdApp {
                         lt,
                         la,
                     );
+                    // The loading screen must always offer a way out (a dead or slow stream
+                    // otherwise traps the user here).
+                    let _ = ui.interact(
+                        full_rect,
+                        egui::Id::new("load_ov_shield"),
+                        Sense::click_and_drag(),
+                    );
+                    let back_r = Rect::from_min_size(
+                        Pos2::new(full_rect.left() + 20.0, full_rect.top() + 18.0),
+                        Vec2::new(34.0, 34.0),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(back_r), |ui| {
+                        ui.set_opacity(la);
+                        if icon_btn(ui, Vec2::new(34.0, 34.0), draw_back)
+                            .on_hover_text("Back to Home (Esc)")
+                            .clicked()
+                        {
+                            self.begin_close_morph(ctx);
+                        }
+                    });
+                    let waited = (lt - self.load_counter.started_at).max(0.0);
+                    if waited > 12.0 {
+                        ui.painter().text(
+                            full_rect.center() + Vec2::new(0.0, 74.0),
+                            Align2::CENTER_CENTER,
+                            "Still connecting… press Esc to go back",
+                            FontId::proportional(13.0),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (170.0 * la) as u8),
+                        );
+                    }
                 }
 
                 // 7. Smooth Full-Screen Frosted AI Dubbing Waiting / Section-Error Overlay
@@ -10820,7 +11297,7 @@ impl StreamdApp {
                         ui.vertical_centered(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(0.0, 14.0);
                             if let Some(fail_reason) = self.dub_failed.clone() {
-                                ui.add_space(28.0);
+                                ui.add_space(14.0);
                                 ui.label(
                                     egui::RichText::new(
                                         "Couldn't generate dubbing for this section",
@@ -10836,6 +11313,37 @@ impl StreamdApp {
                                             .size(12.0)
                                             .color(Color32::from_gray(165)),
                                     );
+                                }
+                                let ranges = cached_section_label(&self.ai.cached_sections);
+                                if !ranges.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(format!("Already dubbed: {ranges}"))
+                                            .size(12.0)
+                                            .color(Color32::from_gray(205)),
+                                    );
+                                }
+                                if let Some((path, _, _)) = self.ai.active_job_latest_dub.clone()
+                                    .or_else(|| self.pending_cached_dub.clone())
+                                    .filter(|(path, _, _)| path.is_file())
+                                {
+                                    for (start, end) in merged_cached_sections(&self.ai.cached_sections).into_iter().take(3) {
+                                        if ui.add(egui::Button::new(format!(
+                                            "Play dubbed  {}–{}",
+                                            media_clock(start), media_clock(end)
+                                        )).frame(false)).clicked() {
+                                            if let Some(mpv) = &self.mpv {
+                                                mpv.add_audio_file(&path.to_string_lossy(), "AI Dub");
+                                                mpv.seek_absolute(start);
+                                                mpv.set_paused(false);
+                                            }
+                                            self.active_dub_start = start;
+                                            self.active_dub_end = end;
+                                            self.dub_failed = None;
+                                            self.dub_waiting_pause = false;
+                                            self.dub_finishing = false;
+                                            self.pending_cached_dub = None;
+                                        }
+                                    }
                                 }
                                 ui.add_space(4.0);
                                 let cont_btn = ui.add(
@@ -10954,6 +11462,16 @@ impl StreamdApp {
                                         .size(13.0)
                                         .color(Color32::from_gray(215)),
                                 );
+                                let (cached, total) = self.ai.active_job_progress;
+                                if total > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{cached}/{total} sections cached on disk"
+                                        ))
+                                        .size(11.5)
+                                        .color(Color32::from_gray(165)),
+                                    );
+                                }
                                 let cont_btn = ui.add(
                                     egui::Button::new(
                                         egui::RichText::new(format!(
@@ -11019,6 +11537,42 @@ impl eframe::App for StreamdApp {
             set_macos_mini_over_fullscreen(self.mini_player);
             ctx.request_repaint();
         }
+        if let Some(rx) = &self.cached_dub_rx {
+            match rx.try_recv() {
+                Ok((session_id, cached)) => {
+                    if self.session.as_ref().is_some_and(|s| s.id == session_id) {
+                        if let Some(dub) = &cached {
+                            self.ai
+                                .cached_dubs
+                                .insert(self.session_source.clone(), dub.clone());
+                        }
+                        self.pending_cached_dub = cached;
+                    }
+                    self.cached_dub_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.cached_dub_rx = None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+        }
+        if self.player_open && self.snap.duration > 0.0 {
+            if let Some((path, start, end)) = self.pending_cached_dub.take() {
+                // Never select a padded/silent hole as if it were completed dialogue.
+                if self.active_dub_end == 0.0
+                    && !self.dub_waiting_pause
+                    && self.snap.position >= start
+                    && self.snap.position < end
+                    && path.is_file()
+                {
+                    if let Some(mpv) = &self.mpv {
+                        mpv.add_audio_file(&path.to_string_lossy(), "AI Dub");
+                        self.active_dub_start = start;
+                        self.active_dub_end = end;
+                    }
+                }
+            }
+        }
         let job_matches_player = self.player_open
             && !self.session_source.is_empty()
             && self.ai.active_job_source.as_deref() == Some(self.session_source.as_str());
@@ -11030,7 +11584,16 @@ impl eframe::App for StreamdApp {
                     .store((self.snap.position.max(0.0) * 1000.0) as u64, Relaxed);
                 // Reopened a video that has been dubbing in the background -> attach ready dub immediately!
                 if self.active_dub_end == 0.0 {
-                    if let Some((path, cs, ce)) = self.ai.active_job_latest_dub.clone() {
+                    if let Some((path, cs, ce)) =
+                        self.ai
+                            .active_job_latest_dub
+                            .clone()
+                            .filter(|(path, start, end)| {
+                                path.is_file()
+                                    && self.snap.position >= *start
+                                    && self.snap.position < *end
+                            })
+                    {
                         if let Some(mpv) = &self.mpv {
                             let prev_ai_aid = self
                                 .snap
@@ -11049,6 +11612,34 @@ impl eframe::App for StreamdApp {
                     }
                 }
             }
+        }
+        if self.player_open
+            && self.active_dub_end > 0.0
+            && (self.snap.position < self.active_dub_start
+                || self.snap.position >= self.active_dub_end)
+            && !(job_matches_player && self.ai.pipeline_rx.is_some())
+            && !self.dub_waiting_pause
+        {
+            let selected_dub = self
+                .snap
+                .audio_tracks
+                .iter()
+                .any(|track| track.selected && track.title.as_deref() == Some("AI Dub"));
+            if selected_dub {
+                if let Some(original) = self
+                    .snap
+                    .audio_tracks
+                    .iter()
+                    .find(|track| track.title.as_deref() != Some("AI Dub"))
+                {
+                    if let Some(mpv) = &self.mpv {
+                        mpv.set_audio_track(original.id);
+                    }
+                    self.flash("Outside cached dub · original audio");
+                }
+            }
+            self.active_dub_start = 0.0;
+            self.active_dub_end = 0.0;
         }
         let (ai_repaint, ai_events) = self.ai.poll();
         if ai_repaint {
@@ -11107,6 +11698,12 @@ impl eframe::App for StreamdApp {
                     if !job_matches_player {
                         continue;
                     }
+                    // A valid cached region elsewhere must stay available, but must
+                    // never move the playhead away from the failed/current section.
+                    if self.snap.position < chunk_start || self.snap.position >= chunk_end {
+                        self.pending_cached_dub = Some((path, chunk_start, chunk_end));
+                        continue;
+                    }
                     if is_first || self.dub_waiting_pause {
                         if let Some(mpv) = &self.mpv {
                             let prev_ai_aid = self
@@ -11119,16 +11716,8 @@ impl eframe::App for StreamdApp {
                             if let Some(old_id) = prev_ai_aid {
                                 mpv.remove_audio_track(old_id);
                             }
-                            if is_first
-                                && (self.snap.position < chunk_start
-                                    || self.snap.position + 1.0 >= chunk_end)
-                            {
-                                mpv.seek_absolute(chunk_start);
-                            }
                         }
-                        if is_first {
-                            self.active_dub_start = chunk_start;
-                        }
+                        self.active_dub_start = chunk_start;
                         self.active_dub_end = chunk_end;
                         self.pending_dub = None;
                         self.dub_failed = None;
@@ -11139,7 +11728,7 @@ impl eframe::App for StreamdApp {
                         self.dub_waiting_pause = false;
                     } else {
                         // Buffer latest spliced track and swap seamlessly right before active_dub_end!
-                        self.pending_dub = Some((path, chunk_end));
+                        self.pending_dub = Some((path, chunk_start, chunk_end));
                     }
                 }
                 ai::AiPipelineEvent::Error(e) => {
@@ -11151,6 +11740,14 @@ impl eframe::App for StreamdApp {
                         }
                     } else if job_matches_player {
                         self.flash(e);
+                    } else {
+                        let title = self.ai.active_job_title.as_deref().unwrap_or("Video");
+                        let message = format!("{title} · dubbing stopped: {e}");
+                        if self.player_open {
+                            self.flash(message);
+                        } else {
+                            self.home_toast = Some((message, Instant::now()));
+                        }
                     }
                 }
                 ai::AiPipelineEvent::Finished => {
@@ -11174,13 +11771,36 @@ impl eframe::App for StreamdApp {
                     }
                 }
                 ai::AiPipelineEvent::SourceLangDetected(_)
+                | ai::AiPipelineEvent::CachedSections(_)
                 | ai::AiPipelineEvent::ChunkProgress { .. }
                 | ai::AiPipelineEvent::Status(_) => {}
             }
         }
-        // Seamlessly swap buffered rolling dub track into mpv right before reaching active_dub_end (or when paused)
+        if self.player_open && !job_matches_player && self.ai.pipeline_rx.is_some() {
+            let title = self.ai.active_job_title.as_deref().unwrap_or("Video");
+            let (done, total) = self.ai.active_job_progress;
+            let label = if total > 0 {
+                format!(
+                    "{title} · {done}/{total} sections cached · {}",
+                    self.ai.pipeline_status
+                )
+            } else {
+                format!("{title} · {}", self.ai.pipeline_status)
+            };
+            egui::Area::new(egui::Id::new("background_dub_status"))
+                .anchor(Align2::LEFT_BOTTOM, Vec2::new(20.0, -80.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(label)
+                            .size(11.5)
+                            .color(Color32::from_gray(185)),
+                    );
+                });
+        }
+        // Swap the rolling track near its frontier, preserving its coverage start too.
         if job_matches_player {
-            if let Some((path, new_end)) = self.pending_dub.clone() {
+            if let Some((path, new_start, new_end)) = self.pending_dub.clone() {
                 if self.snap.paused || self.snap.position + 4.5 >= self.active_dub_end {
                     if let Some(mpv) = &self.mpv {
                         let prev_ai_aid = self
@@ -11197,6 +11817,7 @@ impl eframe::App for StreamdApp {
                             mpv.set_paused(false);
                         }
                     }
+                    self.active_dub_start = new_start;
                     self.active_dub_end = new_end;
                     self.pending_dub = None;
                     self.dub_waiting_pause = false;
@@ -11307,6 +11928,28 @@ impl eframe::App for StreamdApp {
 
         self.handle_dropped_files(ctx);
 
+        if let Some(rx) = &self.source_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.source_rx = None;
+                    match result {
+                        Ok(catalog) => self.add_remote_catalog(catalog),
+                        Err(error) => {
+                            self.err_msg = format!("Could not import source: {error}");
+                            self.home_toast = Some((self.err_msg.clone(), Instant::now()));
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.source_rx = None;
+                    self.err_msg = "Source worker stopped before import completed.".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50))
+                }
+            }
+        }
+
         if let Some(rx) = &self.open_rx {
             if let Ok(res) = rx.try_recv() {
                 self.opening = false;
@@ -11381,6 +12024,56 @@ impl eframe::App for StreamdApp {
     }
 }
 
+#[cfg(test)]
+mod source_library_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_provenance_survives_library_roundtrip() {
+        let raw = serde_json::json!({
+            "name": "My source", "source": "https://media.example.org/catalog.json",
+            "kind": "Folder", "is_local": false, "position": 0.0, "duration": 0.0,
+            "catalog_origin": true,
+            "children": [{
+                "name": "Movies · Film", "source": "https://media.example.org/film.mp4",
+                "kind": "Video", "is_local": false, "position": 42.0, "duration": 120.0,
+                "catalog_origin": true
+            }]
+        });
+        let saved: SavedItem = serde_json::from_value(raw).unwrap();
+        let item = LibraryItem::from_saved(saved);
+        assert!(item.catalog_origin);
+        assert!(item.children[0].catalog_origin);
+        let restored = LibraryItem::from_saved(
+            serde_json::from_str(&serde_json::to_string(&item.to_saved()).unwrap()).unwrap(),
+        );
+        assert!(restored.children[0].catalog_origin);
+        assert_eq!(restored.children[0].position, 42.0);
+        assert_eq!(restored.children[0].name, "Movies · Film");
+    }
+
+    #[test]
+    fn cached_ranges_show_separate_islands() {
+        assert_eq!(
+            cached_section_label(&[(150.0, 180.0), (120.0, 150.0), (240.0, 270.0)]),
+            "2:00–3:00, 4:00–4:30"
+        );
+    }
+
+    #[test]
+    fn legacy_library_items_remain_compatible() {
+        let saved: SavedItem = serde_json::from_value(serde_json::json!({
+            "name": "Local film", "source": "/tmp/film.mp4", "kind": "Video",
+            "is_local": true, "position": 12.0, "duration": 60.0
+        }))
+        .unwrap();
+        let item = LibraryItem::from_saved(saved);
+        assert!(!item.catalog_origin);
+        assert!(item.children.is_empty());
+        assert_eq!(item.position, 12.0);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let initial_arg = std::env::args().nth(1);
     let engine = Engine::start()?;
@@ -11409,4 +12102,23 @@ fn main() -> anyhow::Result<()> {
 
     engine.close_all();
     Ok(())
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::fuzzy_score;
+
+    #[test]
+    fn fuzzy_search_handles_typos_prefixes_and_abbreviations() {
+        assert!(fuzzy_score("Cartoon Network HD.m3u8", "cartoon network").is_some());
+        assert!(fuzzy_score("Cartoon Network", "cartoon netwrk").is_some(), "one typo");
+        assert!(fuzzy_score("Cartoon Network", "cartoom").is_some(), "typo in one word");
+        assert!(fuzzy_score("Cartoon Network", "netw").is_some(), "prefix of a word");
+        assert!(fuzzy_score("Cartoon Network", "cnet").is_some(), "abbreviation");
+        assert!(fuzzy_score("Aadinath TV", "cartoon network").is_none());
+        assert!(fuzzy_score("Aadinath TV", "zzz").is_none());
+        let exact = fuzzy_score("Cartoon Network", "cartoon").unwrap();
+        let typo = fuzzy_score("Cartoom Network", "cartoon").unwrap();
+        assert!(exact < typo, "exact beats typo");
+    }
 }

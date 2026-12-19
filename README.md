@@ -37,5 +37,11 @@ Download a self-contained build (includes `libmpv`) from [Releases](../../releas
 cargo run --release
 ```
 
+## Remote media sources
+
+Paste a public HTTPS M3U channel catalog or Streamd JSON v1 catalog into the Home URL field and click **Add source**. It becomes a persistent, searchable library folder; **Refresh** inside the folder updates entries while preserving matching playback progress.
+
+This is a restricted catalog importer, not a website/iframe browser or an adblock guarantee. See [Remote sources](REMOTE_SOURCES.md) for the self-hosted JSON format, supported playlists, privacy/security limits, and unsupported authentication/LAN scenarios. Imported URLs are stored locally without encryption; do not add secret-bearing links in this version.
+
 ## Shortcuts
 `Space`/`K` Play · `←`/`→`/`J`/`L` ±10s · `↑`/`↓` Volume (up to 300%) · `M` Mute · `F` Fullscreen · `C` Subtitles · `0`–`9` Jump 0–90%
