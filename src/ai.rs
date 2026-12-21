@@ -1401,7 +1401,15 @@ pub fn clear_dub_cache() -> usize {
     n
 }
 
-fn cache_hash(source: &str, target_lang: &str, mode: &str) -> String {
+/// Removes everything a dub of `source` left behind: its work folders and its cloned voices.
+pub(crate) fn purge_dub_traces(source: &str) {
+    for (code, _) in TARGET_LANGUAGES.iter() {
+        let _ = std::fs::remove_dir_all(ai_cache_dir().join(cache_hash(source, code, "v11")));
+    }
+    let _ = std::fs::remove_dir_all(voice_bank_root().join(cache_hash(source, "", "voices_v1")));
+}
+
+pub(crate) fn cache_hash(source: &str, target_lang: &str, mode: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for s in [source, "|", target_lang, "|", mode] {
         for b in s.as_bytes() {
@@ -3170,8 +3178,7 @@ fn lookup_cached_dub_in_at(
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(root).ok()?.flatten() {
         let dir = entry.path();
-        let Some(m) = std::fs::read(dir.join("latest_dub.json"))
-            .ok()
+        let Some(m) = crate::secure::read(&dir.join("latest_dub.json"))
             .and_then(|b| serde_json::from_slice::<DubManifest>(&b).ok())
         else {
             continue;
@@ -3216,6 +3223,10 @@ fn lookup_cached_dub_in_at(
         } else {
             (m.coverage_start, m.coverage_end)
         };
+        if let Some(d) = m.track.parent() {
+            // Playback needs the real audio files, so open this one dub's folder.
+            crate::secure::ensure_open(d);
+        }
         (valid_cached_audio(&m.track, m.track_duration)
             && m.chunks
                 .iter()
@@ -3230,7 +3241,7 @@ fn lookup_cached_dub_in_at(
 fn dub_is_current(track: &Path) -> bool {
     track
         .parent()
-        .and_then(|d| std::fs::read_to_string(d.join("settings.fp")).ok())
+        .and_then(|d| crate::secure::read_to_string(&d.join("settings.fp")))
         .is_some_and(|f| f.trim() == settings_fingerprint())
 }
 
@@ -3908,6 +3919,8 @@ pub fn spawn_ai_pipeline(
     cancel: Arc<AtomicBool>,
 ) -> mpsc::Receiver<AiPipelineEvent> {
     let (tx, rx) = mpsc::channel();
+    // A video from a locked folder is read through a loopback address, decrypted in memory.
+    let media_input = crate::cast_send::vault_loopback(&media_input).unwrap_or(media_input);
     std::thread::spawn(move || {
         let work_dir = ai_cache_dir().join(cache_hash(&source_key, &target_lang_code, "v11"));
         // Different models or engines than the cached dub was made with: start over instead of
@@ -3915,7 +3928,7 @@ pub fn spawn_ai_pipeline(
         let fp = settings_fingerprint();
         let fp_file = work_dir.join("settings.fp");
         if work_dir.is_dir() {
-            let old = std::fs::read_to_string(&fp_file).unwrap_or_default();
+            let old = crate::secure::read_to_string(&fp_file).unwrap_or_default();
             if old.trim() != fp {
                 let _ = std::fs::remove_dir_all(&work_dir);
             }
@@ -3924,6 +3937,9 @@ pub fn spawn_ai_pipeline(
             return;
         };
         let _ = std::fs::create_dir_all(&work_dir);
+        // The dub tools work on real files, so this folder stays open until the app closes.
+        crate::secure::ensure_open(&work_dir);
+        crate::secure::remove(&fp_file);
         let _ = std::fs::write(&fp_file, &fp);
         // Cloned voices live per *video*, not per language, so dubbing the same video into a
         // second language reuses the speakers instead of cloning them again.

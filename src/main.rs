@@ -2,9 +2,32 @@ mod ai;
 mod ai_hub;
 mod ai_settings;
 mod blur;
+mod cast;
+mod cast_send;
+mod grid;
+mod settings_screen;
+mod update;
+
 mod engine;
+mod media_cache;
 mod mpv;
+mod offline;
+mod party;
+mod party_crypto;
+mod rtc;
+mod archive;
+mod biometric;
+mod harden;
+mod lock_ui;
+mod vault_store;
+mod vault_ui;
+mod secure;
+mod torrent;
+mod torrent_ui;
+mod party_ui;
 mod onnx_ai;
+mod previews;
+
 mod sources;
 mod vault;
 
@@ -633,6 +656,148 @@ fn fit_aspect_rect(container: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(container.center(), Vec2::new(w, h))
 }
 
+/// Same colour with its alpha scaled, so layers that belong to a fading reflection fade with it.
+fn scale_alpha(c: Color32, f: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        c.r(),
+        c.g(),
+        c.b(),
+        (c.a() as f32 * f.clamp(0.0, 1.0)) as u8,
+    )
+}
+
+/// Where the cover-fit background media sits, so a reflection can fade back into it.
+fn bg_media_info(rect: Rect, wp: &TextureHandle) -> (egui::TextureId, Rect) {
+    let base = fit_aspect_rect(rect, wp.aspect_ratio());
+    let cover = (rect.width() / base.width())
+        .max(rect.height() / base.height())
+        .max(1.0);
+    (wp.id(), Rect::from_center_size(rect.center(), base.size() * cover))
+}
+
+/// Soft floor fade and side edges for a reflection over a photo/video background: re-draws the
+/// background (and its dim layer) over the reflection with the same alpha ramps the solid-colour
+/// path uses, so the reflection dissolves into the picture instead of ending in a hard box.
+fn paint_media_fade(
+    painter: &egui::Painter,
+    rr: Rect,
+    media: (egui::TextureId, Rect),
+    base: Color32,
+    soft_edges: bool,
+    f: f32,
+) {
+    use egui::epaint::Vertex;
+    let (tex, wr) = media;
+    let top: f32 = if soft_edges { 135.0 } else { 110.0 } / 255.0;
+    let ew = if soft_edges { rr.width() * 0.22 } else { 0.0 };
+    let xs = [rr.left(), rr.left() + ew, rr.right() - ew, rr.right()];
+    let ys = [rr.top(), rr.bottom()];
+    let edge = |c: usize| if soft_edges && (c == 0 || c == 3) { 1.0_f32 } else { 0.0 };
+    let alpha = |c: usize, r: usize| {
+        let v = if r == 0 { top } else { 1.0 };
+        v.max(edge(c)) * f.clamp(0.0, 1.0)
+    };
+    let build = |tex: Option<egui::TextureId>, color: &dyn Fn(f32) -> Color32| {
+        let mut m = match tex {
+            Some(t) => Mesh::with_texture(t),
+            None => Mesh::default(),
+        };
+        for (r, y) in ys.iter().enumerate() {
+            for (c, x) in xs.iter().enumerate() {
+                m.vertices.push(Vertex {
+                    pos: Pos2::new(*x, *y),
+                    // Flat-colour meshes must sample egui's white pixel, not the picture.
+                    uv: if tex.is_some() {
+                        Pos2::new((x - wr.left()) / wr.width(), (y - wr.top()) / wr.height())
+                    } else {
+                        egui::epaint::WHITE_UV
+                    },
+                    color: color(alpha(c, r)),
+                });
+            }
+        }
+        for c in 0..3u32 {
+            m.add_triangle(c, c + 1, c + 5);
+            m.add_triangle(c, c + 5, c + 4);
+        }
+        m
+    };
+    // The real background is the solid colour, then the picture, then the dim layer. A picture with
+    // transparent parts must be rebuilt in that order or the blur behind shows through as a box.
+    painter.add(Shape::mesh(build(None, &|a| {
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), (a * 255.0) as u8)
+    })));
+    painter.add(Shape::mesh(build(Some(tex), &|a| {
+        Color32::from_white_alpha((a * 255.0) as u8)
+    })));
+    painter.add(Shape::mesh(build(None, &|a| {
+        Color32::from_black_alpha((a * 75.0) as u8)
+    })));
+}
+
+/// The blur, floor fade and soft side edges that finish a card's reflection. The resting view and
+/// the open/close animation both call this, so the reflection looks the same in both and nothing
+/// appears or disappears when one hands over to the other. `f` fades the whole finish together.
+fn paint_reflection_finish(
+    painter: &egui::Painter,
+    blur: &Option<Arc<GpuBlur>>,
+    rr: Rect,
+    bg_fill: Color32,
+    bg_media: Option<(egui::TextureId, Rect)>,
+    soft_edges: bool,
+    tint_a: f32,
+    f: f32,
+) {
+    let has_bg_media = bg_media.is_some();
+    paint_frosted(
+        painter,
+        blur,
+        rr,
+        [
+            bg_fill.r() as f32 / 255.0,
+            bg_fill.g() as f32 / 255.0,
+            bg_fill.b() as f32 / 255.0,
+            if has_bg_media { 0.25 } else { tint_a },
+        ],
+        f,
+        false,
+    );
+    if let Some(media) = bg_media {
+        paint_media_fade(painter, rr, media, bg_fill, soft_edges, f);
+        return;
+    }
+    paint_fade_v(
+        painter,
+        rr,
+        Color32::from_rgba_unmultiplied(
+            bg_fill.r(),
+            bg_fill.g(),
+            bg_fill.b(),
+            ((if soft_edges { 135.0 } else { 110.0 }) * f) as u8,
+        ),
+        scale_alpha(bg_fill, f),
+    );
+    if soft_edges {
+        let ew = rr.width() * 0.22;
+        let clear = Color32::from_rgba_unmultiplied(bg_fill.r(), bg_fill.g(), bg_fill.b(), 0);
+        paint_fade_h(
+            painter,
+            Rect::from_min_size(rr.min, Vec2::new(ew, rr.height())),
+            scale_alpha(bg_fill, f),
+            clear,
+        );
+        paint_fade_h(
+            painter,
+            Rect::from_min_size(
+                Pos2::new(rr.right() - ew, rr.top()),
+                Vec2::new(ew, rr.height()),
+            ),
+            clear,
+            scale_alpha(bg_fill, f),
+        );
+    }
+}
+
 fn paint_frosted(
     painter: &egui::Painter,
     blur: &Option<Arc<GpuBlur>>,
@@ -921,6 +1086,22 @@ fn paint_inline_rolling_pct(
 }
 
 // ---------- Smooth GPU vertex-interpolated fade gradients ----------
+/// A padlock, drawn from plain shapes so it needs no icon font.
+fn draw_lock_icon(p: &egui::Painter, c: Pos2, s: f32, col: Color32, open: bool) {
+    let body = Rect::from_center_size(c + Vec2::new(0.0, s * 0.35), Vec2::new(s * 1.5, s * 1.1));
+    p.rect_filled(body, CornerRadius::same((s * 0.12) as u8), col);
+    let r = s * 0.45;
+    let cx = body.center().x + if open { s * 0.35 } else { 0.0 };
+    let top = body.top();
+    let pts: Vec<Pos2> = (0..=16)
+        .map(|i| {
+            let a = std::f32::consts::PI * (i as f32 / 16.0);
+            Pos2::new(cx - r * a.cos(), top - r * a.sin() * 1.3 + if open { -s * 0.12 } else { 0.0 })
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, Stroke::new((s * 0.2).max(1.5), col)));
+}
+
 fn paint_fade_v(p: &egui::Painter, rect: Rect, top_col: Color32, bot_col: Color32) {
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.left_top(), top_col);
@@ -1068,6 +1249,61 @@ fn draw_speaker(p: &egui::Painter, r: Rect, col: Color32, muted: bool) {
     }
 }
 
+/// Flat menu row used by the cast panels (matches the "More options" rows).
+fn cast_row(ui: &mut egui::Ui, width: f32, label: &str, hint: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+    let label: String = if label.chars().count() > 26 {
+        label.chars().take(25).chain(std::iter::once('…')).collect()
+    } else {
+        label.to_owned()
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+    if !hint.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            hint,
+            FontId::proportional(11.0),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 120),
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn cast_panel<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(13, 13, 15, 238))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+            add(ui)
+        })
+        .inner
+}
+
+fn cast_caption(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(11.5)
+            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 140)),
+    );
+}
+
 fn draw_pip(p: &egui::Painter, r: Rect, col: Color32, active: bool) {
     let c = r.center();
     let st = Stroke::new(1.5_f32, col);
@@ -1201,6 +1437,13 @@ fn draw_back(p: &egui::Painter, r: Rect, col: Color32) {
     );
 }
 
+fn draw_chevron_down(p: &egui::Painter, r: Rect, col: Color32) {
+    let c = r.center();
+    let st = Stroke::new(1.5_f32, col);
+    p.line_segment([Pos2::new(c.x - 4.5, c.y - 2.5), Pos2::new(c.x, c.y + 2.5)], st);
+    p.line_segment([Pos2::new(c.x, c.y + 2.5), Pos2::new(c.x + 4.5, c.y - 2.5)], st);
+}
+
 fn draw_chevron_right(p: &egui::Painter, r: Rect, col: Color32) {
     let c = r.center();
     let st = Stroke::new(1.5_f32, col);
@@ -1224,7 +1467,9 @@ fn edit_distance_capped(a: &[char], b: &[char], cap: usize) -> usize {
         let mut cur = vec![i + 1];
         let mut row_min = cur[0];
         for (j, &cb) in b.iter().enumerate() {
-            let v = (prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+            let v = (prev[j] + usize::from(ca != cb))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
             row_min = row_min.min(v);
             cur.push(v);
         }
@@ -1251,8 +1496,16 @@ fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
     if qw.is_empty() {
         return None;
     }
-    let flat_name: String = nw.iter().map(|w| w.iter().collect::<String>()).collect::<Vec<_>>().join(" ");
-    let flat_q: String = qw.iter().map(|w| w.iter().collect::<String>()).collect::<Vec<_>>().join(" ");
+    let flat_name: String = nw
+        .iter()
+        .map(|w| w.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let flat_q: String = qw
+        .iter()
+        .map(|w| w.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ");
     if flat_name.contains(&flat_q) {
         return Some(if flat_name.starts_with(&flat_q) { 0 } else { 1 });
     }
@@ -1304,22 +1557,19 @@ fn fuzzy_score(name: &str, query: &str) -> Option<u32> {
 
 /// Library search across the root and every folder, best matches first.
 fn search_library(library: &[LibraryItem], query: &str) -> Vec<LibraryItem> {
-    let mut hits: Vec<(u32, usize, LibraryItem)> = Vec::new();
-    let mut order = 0usize;
-    for it in library {
-        if it.kind != MediaKind::Folder {
-            if let Some(sc) = fuzzy_score(&it.name, query) {
-                hits.push((sc, order, it.clone()));
-                order += 1;
-            }
-        }
-        for ch in &it.children {
-            if let Some(sc) = fuzzy_score(&ch.name, query) {
-                hits.push((sc, order, ch.clone()));
-                order += 1;
+    fn walk(items: &[LibraryItem], query: &str, order: &mut usize, hits: &mut Vec<(u32, usize, LibraryItem)>) {
+        for it in items {
+            if it.kind == MediaKind::Folder {
+                walk(&it.children, query, order, hits);
+            } else if let Some(sc) = fuzzy_score(&it.name, query) {
+                hits.push((sc, *order, it.clone()));
+                *order += 1;
             }
         }
     }
+    let mut hits: Vec<(u32, usize, LibraryItem)> = Vec::new();
+    let mut order = 0usize;
+    walk(library, query, &mut order, &mut hits);
     hits.sort_by_key(|(sc, o, _)| (*sc, *o));
     hits.into_iter().map(|(_, _, it)| it).collect()
 }
@@ -2320,6 +2570,8 @@ struct SavedItem {
     children: Vec<SavedItem>,
     #[serde(default)]
     catalog_origin: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alternatives: Vec<String>,
 }
 
 fn library_state_path() -> PathBuf {
@@ -2352,6 +2604,71 @@ fn thumb_cache_dir() -> PathBuf {
     dir
 }
 
+static REMOTE_THUMBS_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Live streams and manifests rather than a file with a start and an end.
+fn is_stream_url(url: &str) -> bool {
+    let l = url.to_ascii_lowercase();
+    let path = l.split(['?', '#']).next().unwrap_or("");
+    path.ends_with(".m3u8") || path.ends_with(".mpd") || path.ends_with(".m3u") || !path.rsplit('/').next().unwrap_or("").contains('.')
+}
+
+static LOGO_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn logo_urls_path() -> PathBuf {
+    library_state_path().with_file_name("catalog_logos.json")
+}
+
+fn load_logo_urls() -> HashMap<String, String> {
+    secure::read(&logo_urls_path())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_logo_urls(map: &HashMap<String, String>) {
+    if let Ok(b) = serde_json::to_vec(map) {
+        let _ = secure::write(&logo_urls_path(), &b);
+    }
+}
+
+/// Downloads a logo (public HTTPS only, small, no redirects) and centres it on a dark 16:9 tile
+/// so it looks right next to ordinary video thumbnails.
+fn fetch_logo_tile(url: &str) -> Option<ColorImage> {
+    // Many playlists point at SVG logos on Wikimedia, which can't be decoded directly; its own
+    // rendered PNG of the same file can.
+    let rendered;
+    let url = match url.strip_prefix("https://upload.wikimedia.org/wikipedia/commons/") {
+        Some(rest) if rest.ends_with(".svg") && !rest.starts_with("thumb/") => {
+            let file = rest.rsplit('/').next().unwrap_or(rest);
+            rendered = format!("https://upload.wikimedia.org/wikipedia/commons/thumb/{rest}/500px-{file}.png");
+            rendered.as_str()
+        }
+        _ if url.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|p| p.ends_with(".svg")) => return None,
+        _ => url,
+    };
+    let client = sources::media_client(url).ok()?;
+    let url = url.to_owned();
+    let bytes: Vec<u8> = {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        rt.block_on(async {
+            let resp = client.get(&url).header("User-Agent", "streamd/0.1 (video player)").send().await.ok()?;
+            if !resp.status().is_success() || resp.content_length().map_or(false, |n| n > 1_500_000) {
+                return None;
+            }
+            let b = resp.bytes().await.ok()?;
+            (b.len() <= 1_500_000).then(|| b.to_vec())
+        })
+    }?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (tw, th) = (480u32, 270u32);
+    let mut canvas = image::RgbaImage::from_pixel(tw, th, image::Rgba([34, 34, 38, 255]));
+    let scale = (400.0 / img.width() as f32).min(200.0 / img.height() as f32).min(4.0);
+    let (nw, nh) = (((img.width() as f32 * scale) as u32).max(1), ((img.height() as f32 * scale) as u32).max(1));
+    let small = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Lanczos3);
+    image::imageops::overlay(&mut canvas, &small, ((tw - nw) / 2) as i64, ((th - nh) / 2) as i64);
+    Some(ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], canvas.as_raw()))
+}
+
 fn thumb_cache_path(source: &str, is_poster: bool) -> PathBuf {
     // Deterministic 64-bit FNV-1a hash so cached thumbnails survive restarts across all platforms
     let mut h: u64 = 0xcbf29ce484222325;
@@ -2363,7 +2680,34 @@ fn thumb_cache_path(source: &str, is_poster: bool) -> PathBuf {
     thumb_cache_dir().join(format!("{h:016x}_{kind}.jpg"))
 }
 
+fn save_thumb_sync(source: &str, ci: &ColorImage) {
+    if vault_ui::is_vault_source(source) {
+        return;
+    }
+    let (w, h) = (ci.size[0] as u32, ci.size[1] as u32);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for px in &ci.pixels {
+        rgb.extend_from_slice(&[px.r(), px.g(), px.b()]);
+    }
+    if let Some(img) = image::RgbImage::from_raw(w, h, rgb) {
+        save_jpeg(&thumb_cache_path(source, true), &img);
+    }
+}
+
+fn save_jpeg(path: &std::path::Path, img: &image::RgbImage) {
+    let mut out = std::io::Cursor::new(Vec::new());
+    if img.write_to(&mut out, image::ImageFormat::Jpeg).is_ok() {
+        let _ = secure::write(path, out.get_ref());
+    }
+}
+
 fn save_cached_thumb_async(source: String, is_poster: bool, ci: &ColorImage) {
+    if vault_ui::is_vault_source(&source) {
+        return;
+    }
     let w = ci.size[0] as u32;
     let h = ci.size[1] as u32;
     if w == 0 || h == 0 {
@@ -2378,14 +2722,14 @@ fn save_cached_thumb_async(source: String, is_poster: bool, ci: &ColorImage) {
     let path = thumb_cache_path(&source, is_poster);
     std::thread::spawn(move || {
         if let Some(img) = image::RgbImage::from_raw(w, h, rgb) {
-            let _ = img.save_with_format(&path, image::ImageFormat::Jpeg);
+            save_jpeg(&path, &img);
         }
     });
 }
 
 fn delete_cached_thumbs(source: &str) {
-    let _ = std::fs::remove_file(thumb_cache_path(source, true));
-    let _ = std::fs::remove_file(thumb_cache_path(source, false));
+    secure::remove(&thumb_cache_path(source, true));
+    secure::remove(&thumb_cache_path(source, false));
 }
 
 fn clear_all_cached_thumbs() {
@@ -2409,6 +2753,7 @@ struct LibraryItem {
     resume_thumb: Option<TextureHandle>, // exact paused frame shown when card is focused in center
     children: Vec<LibraryItem>, // isolated items when kind == MediaKind::Folder
     catalog_origin: bool,
+    alternatives: Vec<String>,
 }
 
 impl LibraryItem {
@@ -2421,8 +2766,9 @@ impl LibraryItem {
             position: self.position,
             duration: self.duration,
             last_idx: self.last_idx,
-            children: self.children.iter().map(Self::to_saved).collect(),
+            children: if vault_ui::folder_id(&self.source).is_some() { Vec::new() } else { self.children.iter().map(Self::to_saved).collect() },
             catalog_origin: self.catalog_origin,
+            alternatives: self.alternatives.clone(),
         }
     }
 
@@ -2439,6 +2785,7 @@ impl LibraryItem {
             resume_thumb: None,
             children: s.children.into_iter().map(Self::from_saved).collect(),
             catalog_origin: s.catalog_origin,
+            alternatives: s.alternatives,
         }
     }
 }
@@ -2467,15 +2814,23 @@ enum OptTab {
     Chapters,
 }
 
-impl OptTab {
-    fn idx(self) -> f32 {
-        match self {
-            OptTab::Audio => 0.0,
-            OptTab::Subs => 1.0,
-            OptTab::Video => 2.0,
-            OptTab::Chapters => 3.0,
-        }
-    }
+struct PendingOpen {
+
+    source: String,
+    resume: Option<f64>,
+    folder_index: Option<usize>,
+    result: mpsc::Receiver<anyhow::Result<engine::Opened>>,
+}
+
+enum CardSource {
+    Local(String),
+    Session(SessionMeta),
+}
+
+struct ThumbResult {
+    generation: u64,
+    bucket: u64,
+    image: Option<ColorImage>,
 }
 
 struct StreamdApp {
@@ -2492,14 +2847,31 @@ struct StreamdApp {
     cookie: String,
     user_agent: String,
     seed_file: Option<PathBuf>,
-    opening: bool,
-    open_rx: Option<mpsc::Receiver<anyhow::Result<SessionMeta>>>,
+    opening: Option<PendingOpen>,
     source_rx: Option<mpsc::Receiver<anyhow::Result<sources::Catalog>>>,
     offline_save_rx: Option<mpsc::Receiver<Result<f32, String>>>,
     offline_save_pct: Option<f32>,
+    offline_dest: Option<PathBuf>,
     err_msg: String,
+    cast: Option<cast::CastReceiver>,
+    cast_msg: String,
+    cast_host: Option<cast_send::MediaHost>,
+    cast_out: Option<cast_send::CastSession>,
+    cast_devices: Vec<cast_send::Device>,
+    cast_scan: Option<mpsc::Receiver<cast_send::Device>>,
+    cast_scanned: bool,
+    cast_screen_mode: bool,
+    cast_mirror: Option<cast_send::ScreenMirror>,
+    cast_mirror_rx: Option<mpsc::Receiver<(cast_send::Device, Result<cast_send::ScreenMirror, String>)>>,
+    settings_page_t: f32,
+    settings_page: settings_screen::SettingsPage,
+    storage: Option<settings_screen::StorageReport>,
+    storage_rx: Option<mpsc::Receiver<settings_screen::StorageReport>>,
+    cast_ask: Option<(String, String)>,
     library: Vec<LibraryItem>,
     active_folder: Option<usize>,
+    /// A folder inside the open folder (a season inside a show), as an index into its children.
+    active_sub: Option<usize>,
     carousel_target: usize,
     carousel_pos: f32,
     folder_carousel_target: usize,
@@ -2536,6 +2908,22 @@ struct StreamdApp {
     ai_modal_open: bool,
     ai_modal_t: f32,
     hub: ai_hub::HubState,
+    updater: update::Updater,
+    grid_mode: bool,
+    pu: party_ui::PartyUi,
+    vui: vault_ui::VaultUi,
+    tor: torrent_ui::TorrentUi,
+    vault_toast: (mpsc::Sender<String>, mpsc::Receiver<String>),
+    locked: bool,
+    pending_arg: Option<String>,
+    lock: lock_ui::LockUi,
+    logo_ready: Arc<std::sync::Mutex<Vec<String>>>,
+    logo_urls: HashMap<String, String>,
+    grid_origin: Option<Rect>,
+    grid_scroll: f32,
+    grid_sel: Option<usize>,
+    grid_kb: bool,
+    grid_last_ptr: Option<Pos2>,
     active_dub_start: f64,
     active_dub_end: f64,
     pending_dub: Option<(PathBuf, f64, f64)>,
@@ -2637,8 +3025,9 @@ struct StreamdApp {
     // Scrub preview GPU texture cache
     thumb_cache: HashMap<u64, TextureHandle>,
     thumb_gen: Arc<AtomicU64>,
-    thumb_rx: mpsc::Receiver<(u64, ColorImage)>,
-    thumb_tx: mpsc::Sender<(u64, ColorImage)>,
+    thumb_rx: mpsc::Receiver<ThumbResult>,
+    thumb_tx: mpsc::Sender<ThumbResult>,
+    thumb_retry: Option<Instant>,
     last_thumb_bucket: i64,
     active_thumb: Option<(u64, TextureHandle)>,
     hover_x_smooth: f32,
@@ -2699,14 +3088,30 @@ impl StreamdApp {
             cookie: String::new(),
             user_agent: String::new(),
             seed_file: None,
-            opening: false,
-            open_rx: None,
+            opening: None,
             source_rx: None,
             offline_save_rx: None,
             offline_save_pct: None,
+            offline_dest: None,
             err_msg: String::new(),
+            cast: None,
+            cast_msg: String::new(),
+            cast_host: None,
+            cast_out: None,
+            cast_devices: Vec::new(),
+            cast_scan: None,
+            cast_scanned: false,
+            cast_screen_mode: false,
+            cast_mirror: None,
+            cast_mirror_rx: None,
+            settings_page_t: 1.0,
+            settings_page: settings_screen::SettingsPage::default(),
+            storage: None,
+            storage_rx: None,
+            cast_ask: None,
             library: Vec::new(),
             active_folder: None,
+            active_sub: None,
             carousel_target: 0,
             carousel_pos: 0.0,
             folder_carousel_target: 0,
@@ -2743,6 +3148,22 @@ impl StreamdApp {
             ai_modal_open: false,
             ai_modal_t: 0.0,
             hub: ai_hub::HubState::default(),
+            updater: update::Updater::default(),
+            grid_mode: grid::load_mode(),
+            pu: party_ui::PartyUi::new(),
+            vui: Default::default(),
+            tor: Default::default(),
+            vault_toast: mpsc::channel(),
+            locked: false,
+            pending_arg: None,
+            lock: Default::default(),
+            logo_ready: Arc::new(std::sync::Mutex::new(Vec::new())),
+            logo_urls: load_logo_urls(),
+            grid_origin: None,
+            grid_scroll: 0.0,
+            grid_sel: None,
+            grid_kb: false,
+            grid_last_ptr: None,
             active_dub_start: 0.0,
             active_dub_end: 0.0,
             pending_dub: None,
@@ -2832,34 +3253,66 @@ impl StreamdApp {
             thumb_gen: Arc::new(AtomicU64::new(0)),
             thumb_rx,
             thumb_tx,
+            thumb_retry: None,
             last_thumb_bucket: -1,
             active_thumb: None,
             hover_x_smooth: 0.0,
             hover_t: 0.0,
         };
 
-        app.load_library(&cc.egui_ctx);
-
-        if let Some(arg) = initial_arg {
-            let p = PathBuf::from(arg.strip_prefix("file://").unwrap_or(&arg));
-            if p.is_dir() {
-                app.add_folder(p, &cc.egui_ctx);
-            } else if p.is_file() {
-                if is_photo_ext(&p) {
-                    app.open_photo_path(p, false, false, &cc.egui_ctx);
-                } else {
-                    app.open_local_path(p, true);
-                }
-            } else if arg.starts_with("http://") || arg.starts_with("https://") {
-                app.url = arg;
-                app.start_open_url();
-            }
+        app.locked = vault::is_locked(&library_state_path().parent().map(PathBuf::from).unwrap_or_default());
+        if app.locked {
+            // Nothing is read or opened until the passphrase is entered.
+            app.pending_arg = initial_arg;
+        } else {
+            app.pending_arg = initial_arg;
+            app.after_unlock(&cc.egui_ctx);
         }
 
         app
     }
 
+    /// Loads everything that lives on disk. With a passphrase set this waits for the unlock screen.
+    fn after_unlock(&mut self, ctx: &egui::Context) {
+        self.pu.profile = party::Profile::load();
+        ai_settings::reload();
+        secure::launch_sweep();
+        self.load_library(&ctx);
+        offline::load_pref();
+        if let Some(job) = offline::Job::pending() {
+            let req = OpenReq {
+                url: job.url,
+                alternatives: job.alternatives,
+                ..Default::default()
+            };
+            self.launch_save(None, req, job.catalog, job.dest);
+            self.home_toast = Some(("Resuming offline save".into(), Instant::now()));
+        }
+
+        if let Some(arg) = self.pending_arg.take() {
+            let p = PathBuf::from(arg.strip_prefix("file://").unwrap_or(&arg));
+            if p.is_dir() {
+                self.add_folder(p, &ctx);
+            } else if p.is_file() {
+                if is_photo_ext(&p) {
+                    self.open_photo_path(p, false, false, &ctx);
+                } else {
+                    self.open_local_path(p, true);
+                }
+            } else if arg.starts_with("magnet:") {
+                self.torrent_add_magnet(arg);
+            } else if arg.starts_with("http://") || arg.starts_with("https://") {
+                self.url = arg;
+                self.start_open_url();
+            }
+        }
+
+    }
+
     fn save_library(&self) {
+        if self.locked {
+            return;
+        }
         let saved: Vec<SavedItem> = self.library.iter().map(LibraryItem::to_saved).collect();
         if let Ok(json) = serde_json::to_vec(&saved) {
             let plain = library_state_path();
@@ -2908,8 +3361,7 @@ impl StreamdApp {
                     let sec = item.position.max(3.0).round() as u64;
                     self.spawn_card_thumb(
                         item.source.clone(),
-                        String::new(),
-                        Some(item.source),
+                        CardSource::Local(item.source),
                         sec,
                         true,
                         ctx,
@@ -2930,8 +3382,7 @@ impl StreamdApp {
                         } else if cover.is_local {
                             self.spawn_card_thumb(
                                 item.source.clone(),
-                                String::new(),
-                                Some(cover.source.clone()),
+                                CardSource::Local(cover.source.clone()),
                                 3,
                                 true,
                                 ctx,
@@ -2953,8 +3404,7 @@ impl StreamdApp {
                         } else if ch.is_local {
                             self.spawn_card_thumb(
                                 ch.source.clone(),
-                                String::new(),
-                                Some(ch.source.clone()),
+                                CardSource::Local(ch.source.clone()),
                                 3,
                                 true,
                                 ctx,
@@ -2974,15 +3424,35 @@ impl StreamdApp {
         center_idx: usize,
         ctx: &egui::Context,
     ) {
+        self.hydrate_range(items, center_idx.saturating_sub(5), center_idx + 6, ctx);
+    }
+
+    fn hydrate_range(&mut self, items: &[LibraryItem], lo: usize, hi: usize, ctx: &egui::Context) {
+        {
+            // Logos that finished downloading in the background: let those tiles load from disk.
+            let ready: Vec<String> = std::mem::take(&mut *self.logo_ready.lock().unwrap());
+            for s in &ready {
+                self.thumb_requested.remove(s);
+            }
+            if !ready.is_empty() {
+                ctx.request_repaint();
+            }
+        }
         if items.is_empty() {
             return;
         }
-        let lo = center_idx.saturating_sub(5);
-        let hi = (center_idx + 6).min(items.len());
+        // Nothing from a locked folder is ever turned into a picture, inside it or on its card.
+        let in_vault = self.active_folder.and_then(|i| self.library.get(i)).is_some_and(|f| vault_ui::folder_id(&f.source).is_some());
+        if in_vault {
+            return;
+        }
+        let hi = hi.min(items.len());
+        let lo = lo.min(hi);
         let to_load: Vec<LibraryItem> = items[lo..hi]
             .iter()
             .filter(|it| {
-                it.poster_thumb.is_none()
+                !vault_ui::is_vault_source(&it.source)
+                    && it.poster_thumb.is_none()
                     && it.resume_thumb.is_none()
                     && !self.thumb_requested.contains(&it.source)
             })
@@ -2995,15 +3465,15 @@ impl StreamdApp {
             // video frames permanently stored until the item is removed!)
             let p_cache = thumb_cache_path(&it.source, true);
             let r_cache = thumb_cache_path(&it.source, false);
-            let has_p_cache = p_cache.exists();
-            let has_r_cache = r_cache.exists();
+            let has_p_cache = secure::exists(&p_cache);
+            let has_r_cache = secure::exists(&r_cache);
             if has_p_cache || has_r_cache {
                 let tx = self.card_thumb_tx.clone();
                 let egui_ctx = ctx.clone();
                 let src_key = it.source.clone();
                 std::thread::spawn(move || {
                     for (is_poster, path) in [(true, p_cache), (false, r_cache)] {
-                        if let Ok(bytes) = std::fs::read(&path) {
+                        if let Some(bytes) = secure::read(&path) {
                             if let Ok(img) = image::load_from_memory(&bytes) {
                                 let rgba = img.to_rgba8();
                                 let ci = ColorImage::from_rgba_unmultiplied(
@@ -3034,6 +3504,28 @@ impl StreamdApp {
                 self.spawn_youtube_poster(it.source.clone(), ctx);
                 continue;
             }
+            if it.catalog_origin && it.kind == MediaKind::Video {
+                if let Some(logo) = self.logo_urls.get(&it.source).cloned() {
+                    if LOGO_INFLIGHT.load(std::sync::atomic::Ordering::Relaxed) >= 6 {
+                        // Too many fetches at once: try this one again shortly.
+                        self.thumb_requested.remove(&it.source);
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    } else {
+                        self.spawn_logo_poster(it.source.clone(), logo, ctx);
+                    }
+                    continue;
+                }
+            }
+            if it.catalog_origin && it.kind == MediaKind::Video && !is_stream_url(&it.source) {
+                // A real file on a server (an episode, a film): grab a frame from it.
+                if REMOTE_THUMBS_INFLIGHT.load(std::sync::atomic::Ordering::Relaxed) >= 3 {
+                    self.thumb_requested.remove(&it.source);
+                    ctx.request_repaint_after(Duration::from_millis(400));
+                } else {
+                    self.spawn_remote_thumb(it.source.clone(), it.source.clone(), it.alternatives.clone(), it.position, ctx);
+                }
+                continue;
+            }
             match it.kind {
                 MediaKind::Photo if it.is_local => {
                     self.spawn_photo_thumb(it.source.clone(), PathBuf::from(&it.source), 640, ctx);
@@ -3045,17 +3537,26 @@ impl StreamdApp {
                     let sec = it.position.max(3.0).round() as u64;
                     self.spawn_card_thumb(
                         it.source.clone(),
-                        String::new(),
-                        Some(it.source),
+                        CardSource::Local(it.source),
                         sec,
                         true,
                         ctx,
                     );
                 }
                 MediaKind::Folder => {
-                    let c_idx = it.last_idx.min(it.children.len().saturating_sub(1));
-                    if let Some(cover) = it.children.get(c_idx) {
-                        if cover.kind == MediaKind::Photo {
+                    // A folder's picture is the first thing inside it, however deep.
+                    let mut cover_opt = it.children.get(it.last_idx.min(it.children.len().saturating_sub(1)));
+                    while let Some(c) = cover_opt.filter(|c| c.kind == MediaKind::Folder) {
+                        cover_opt = c.children.get(c.last_idx.min(c.children.len().saturating_sub(1)));
+                    }
+                    if let Some(cover) = cover_opt {
+                        if cover.catalog_origin && !cover.is_local && cover.kind == MediaKind::Video {
+                            if let Some(logo) = self.logo_urls.get(&cover.source).cloned() {
+                                self.spawn_logo_poster(it.source.clone(), logo, ctx);
+                            } else if !is_stream_url(&cover.source) {
+                                self.spawn_remote_thumb(it.source.clone(), cover.source.clone(), cover.alternatives.clone(), cover.position, ctx);
+                            }
+                        } else if cover.kind == MediaKind::Photo {
                             self.spawn_photo_thumb(
                                 it.source.clone(),
                                 PathBuf::from(&cover.source),
@@ -3067,8 +3568,7 @@ impl StreamdApp {
                         } else if cover.is_local {
                             self.spawn_card_thumb(
                                 it.source.clone(),
-                                String::new(),
-                                Some(cover.source.clone()),
+                                CardSource::Local(cover.source.clone()),
                                 3,
                                 true,
                                 ctx,
@@ -3106,6 +3606,9 @@ impl StreamdApp {
         max_dim: u32,
         ctx: &egui::Context,
     ) {
+        if vault_ui::is_vault_source(&source_key) {
+            return;
+        }
         let tx = self.card_thumb_tx.clone();
         let egui_ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -3117,6 +3620,9 @@ impl StreamdApp {
     }
 
     fn spawn_audio_art(&self, source_key: String, path: String, ctx: &egui::Context) {
+        if vault_ui::is_vault_source(&source_key) {
+            return;
+        }
         let eng = self.engine.clone();
         let tx = self.card_thumb_tx.clone();
         let egui_ctx = ctx.clone();
@@ -3201,6 +3707,7 @@ impl StreamdApp {
                 resume_thumb: None,
                 children: Vec::new(),
                 catalog_origin: false,
+                alternatives: Vec::new(),
             });
             if children.len() <= 12 {
                 if kind == MediaKind::Photo {
@@ -3208,7 +3715,7 @@ impl StreamdApp {
                 } else if kind == MediaKind::Audio {
                     self.spawn_audio_art(p_str.clone(), p_str, ctx);
                 } else {
-                    self.spawn_card_thumb(p_str.clone(), String::new(), Some(p_str), 3, true, ctx);
+                    self.spawn_card_thumb(p_str.clone(), CardSource::Local(p_str), 3, true, ctx);
                 }
             }
         }
@@ -3225,8 +3732,7 @@ impl StreamdApp {
             } else {
                 self.spawn_card_thumb(
                     folder_src.clone(),
-                    String::new(),
-                    Some(first.to_string_lossy().into_owned()),
+                    CardSource::Local(first.to_string_lossy().into_owned()),
                     3,
                     true,
                     ctx,
@@ -3252,6 +3758,7 @@ impl StreamdApp {
                     resume_thumb: None,
                     children,
                     catalog_origin: false,
+                    alternatives: Vec::new(),
                 },
             );
             self.carousel_target = 1;
@@ -3301,6 +3808,7 @@ impl StreamdApp {
                         source: src.clone(),
                         kind: MediaKind::Photo,
                         catalog_origin: false,
+                        alternatives: Vec::new(),
                         is_local: true,
                         position: 0.0,
                         duration: 0.0,
@@ -3380,24 +3888,50 @@ impl StreamdApp {
     }
 
     fn has_media_queue(&self) -> bool {
+        if self.player_open && self.mpv.as_ref().is_some_and(|m| m.playlist_count() > 1) {
+            return true;
+        }
         if let Some(fi) = self.active_folder {
-            return self.library.get(fi).map_or(false, |f| f.children.len() > 1);
+            return self.folder_ref(fi).map_or(false, |f| f.children.len() > 1);
         }
         self.queue.len() > 1
     }
 
     fn step_media_queue(&mut self, delta: isize, keep_slideshow: bool, ctx: &egui::Context) {
+        if self.opening.is_some() || self.closing_morph || self.pending_close_since.is_some() {
+            return;
+        }
+        if self.player_open && delta != 0 {
+            if let Some(mpv) = self.mpv.as_ref().filter(|m| m.playlist_count() > 1) {
+                if delta > 0 {
+                    mpv.playlist_next();
+                } else {
+                    mpv.playlist_prev();
+                }
+                self.flash(if delta > 0 { "Next" } else { "Previous" });
+                return;
+            }
+        }
         if let Some(fi) = self.active_folder {
-            if let Some(folder) = self.library.get(fi) {
+            if let Some(folder) = self.folder_ref(fi) {
                 let len = folder.children.len();
                 if len == 0 {
                     return;
                 }
                 let next = (self.folder_carousel_target as isize + delta).rem_euclid(len as isize)
                     as usize;
+                let item = folder.children[next].clone();
+                if !item.is_local {
+                    self.photo_viewer = None;
+                    self.open_remote(
+                        item.source,
+                        (item.position > 0.1).then_some(item.position),
+                        Some(next),
+                    );
+                    return;
+                }
                 self.folder_carousel_target = next;
                 self.folder_carousel_pos = next as f32;
-                let item = folder.children[next].clone();
                 let path = PathBuf::from(&item.source);
                 if item.kind == MediaKind::Photo {
                     self.open_photo_path(path, keep_slideshow, true, ctx);
@@ -3412,6 +3946,7 @@ impl StreamdApp {
                 return;
             }
         }
+
         if self.queue.len() <= 1 {
             // Fallback: step through playable non-folder items on Home (e.g. YouTube links & videos)
             let playable: Vec<LibraryItem> = self
@@ -3462,18 +3997,82 @@ impl StreamdApp {
         }
     }
 
+    fn catalog_item(&self, source: &str) -> Option<&LibraryItem> {
+        fn find<'a>(items: &'a [LibraryItem], source: &str) -> Option<&'a LibraryItem> {
+            for item in items {
+                if item.catalog_origin && item.kind != MediaKind::Folder && item.source == source {
+                    return Some(item);
+                }
+                if let Some(found) = find(&item.children, source) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        find(&self.library, source)
+    }
+
+    /// The folder whose contents are on screen: the open folder, or the season inside it.
+    fn folder_ref(&self, fi: usize) -> Option<&LibraryItem> {
+        let f = self.library.get(fi)?;
+        match self.active_sub.and_then(|s| f.children.get(s)).filter(|c| c.kind == MediaKind::Folder) {
+            Some(sub) => Some(sub),
+            None => Some(f),
+        }
+    }
+
+    /// Back one step: out of a season into its show, or out of the show to Home.
+    fn leave_folder_level(&mut self, in_folder: Option<usize>) {
+        if self.active_sub.take().is_some() {
+            let idx = in_folder
+                .and_then(|fi| self.library.get(fi))
+                .map_or(0, |f| f.last_idx.min(f.children.len().saturating_sub(1)));
+            self.folder_carousel_target = idx;
+            self.folder_carousel_pos = idx as f32;
+        } else {
+            self.active_folder = None;
+        }
+    }
+
+    fn folder_mut(&mut self, fi: usize) -> Option<&mut LibraryItem> {
+        let sub = self.active_sub;
+        let f = self.library.get_mut(fi)?;
+        match sub.filter(|s| f.children.get(*s).is_some_and(|c| c.kind == MediaKind::Folder)) {
+            Some(s) => f.children.get_mut(s),
+            None => Some(f),
+        }
+    }
+
     fn is_catalog_media(&self, source: &str) -> bool {
-        self.library.iter().any(|item| {
-            (item.catalog_origin && item.source == source)
-                || item
-                    .children
-                    .iter()
-                    .any(|child| child.catalog_origin && child.source == source)
-        })
+        self.catalog_item(source).is_some()
+    }
+
+    fn remote_request(&self, url: String) -> (OpenReq, bool) {
+        if let Some(item) = self.catalog_item(&url) {
+            return (
+                OpenReq {
+                    url,
+                    alternatives: item.alternatives.clone(),
+                    ..Default::default()
+                },
+                true,
+            );
+        }
+        (
+            OpenReq {
+                url,
+                referer: self.referer.clone(),
+                cookie: self.cookie.clone(),
+                user_agent: self.user_agent.clone(),
+                seed_file: self.seed_file.clone(),
+                ..Default::default()
+            },
+            false,
+        )
     }
 
     fn start_source_import(&mut self) {
-        if self.source_rx.is_some() || self.opening || self.url.trim().is_empty() {
+        if self.source_rx.is_some() || self.opening.is_some() || self.url.trim().is_empty() {
             return;
         }
         self.err_msg.clear();
@@ -3485,12 +4084,61 @@ impl StreamdApp {
         });
     }
 
+    /// A `.m3u` / `.m3u8` file that lists many items (episodes, channels) becomes a folder to
+    /// browse, instead of being handed to the player as if it were one video. Returns whether
+    /// the file was taken as a playlist.
+    fn import_playlist_file(&mut self, path: &Path) -> bool {
+        let is_list = matches!(
+            path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+            Some("m3u" | "m3u8")
+        );
+        if !is_list || !path.is_file() {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else { return false };
+        if bytes.len() > 2 * 1024 * 1024 {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // A stream's own HLS playlist is for the player, not a list of things to pick from.
+        if text.lines().any(|l| l.starts_with("#EXT-X-")) {
+            return false;
+        }
+        match sources::parse_catalog(&text, "https://example.org/") {
+            Ok(mut catalog) if !catalog.entries.is_empty() => {
+                catalog.name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().replace(['_', '-'], " "))
+                    .unwrap_or_else(|| "Playlist".into());
+                catalog.source_url = path.to_string_lossy().into_owned();
+                self.photo_viewer = None;
+                self.add_remote_catalog(catalog);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                self.err_msg = format!("Could not read playlist: {e}");
+                self.home_toast = Some((self.err_msg.clone(), Instant::now()));
+                true
+            }
+        }
+    }
+
     fn add_remote_catalog(&mut self, catalog: sources::Catalog) {
         if catalog.entries.is_empty() {
             self.err_msg = "Source has no playable entries.".into();
             return;
         }
         let skipped = catalog.skipped;
+        for e in &catalog.entries {
+            if let Some(l) = &e.logo {
+                self.logo_urls.insert(e.url.clone(), l.clone());
+            }
+        }
+        save_logo_urls(&self.logo_urls);
+        self.prefetch_logos(
+            catalog.entries.iter().filter_map(|e| e.logo.clone().map(|l| (e.url.clone(), l))).collect(),
+        );
         let previous = self.library.iter().find(|item| {
             item.catalog_origin
                 && item.kind == MediaKind::Folder
@@ -3499,38 +4147,86 @@ impl StreamdApp {
         let previous_selected = previous
             .and_then(|folder| folder.children.get(folder.last_idx))
             .map(|child| child.source.clone());
-        let old_children: HashMap<_, _> = previous
-            .into_iter()
-            .flat_map(|folder| folder.children.iter())
-            .map(|item| (item.source.clone(), item))
-            .collect();
-        let children: Vec<_> = catalog
-            .entries
-            .into_iter()
-            .map(|entry| {
-                let mut child = old_children
-                    .get(&entry.url)
-                    .map(|item| (*item).clone())
-                    .unwrap_or(LibraryItem {
-                        name: String::new(),
-                        source: entry.url,
-                        kind: MediaKind::Video,
+        // Everything already known about the old import, at any depth, so watch progress and
+        // thumbnails survive a refresh.
+        let mut old_children: HashMap<String, LibraryItem> = HashMap::new();
+        let mut old_last: HashMap<String, usize> = HashMap::new();
+        fn collect(items: &[LibraryItem], files: &mut HashMap<String, LibraryItem>, last: &mut HashMap<String, usize>) {
+            for it in items {
+                if it.kind == MediaKind::Folder {
+                    last.insert(it.source.clone(), it.last_idx);
+                    collect(&it.children, files, last);
+                } else {
+                    files.insert(it.source.clone(), it.clone());
+                }
+            }
+        }
+        if let Some(p) = previous {
+            collect(&p.children, &mut old_children, &mut old_last);
+        }
+        let mut groups: Vec<String> = Vec::new();
+        for e in &catalog.entries {
+            let g = e.group.clone().unwrap_or_else(|| "Other".to_string());
+            if !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
+        // A list with several groups (seasons, categories) becomes folders inside the folder.
+        let nested = groups.len() >= 2;
+        let source_url = catalog.source_url.clone();
+        let mut episodes: Vec<(String, LibraryItem)> = Vec::new();
+        for entry in catalog.entries {
+            let group = entry.group.clone().unwrap_or_else(|| "Other".to_string());
+            let mut child = old_children.get(&entry.url).cloned().unwrap_or(LibraryItem {
+                name: String::new(),
+                source: entry.url.clone(),
+                kind: MediaKind::Video,
+                is_local: false,
+                catalog_origin: true,
+                alternatives: Vec::new(),
+                position: 0.0,
+                duration: 0.0,
+                last_idx: 0,
+                poster_thumb: None,
+                resume_thumb: None,
+                children: Vec::new(),
+            });
+            child.alternatives = entry.alternatives;
+            child.name = match (&entry.group, nested) {
+                (Some(g), false) => format!("{g} · {}", entry.name),
+                _ => entry.name,
+            };
+            episodes.push((group, child));
+        }
+        let children: Vec<LibraryItem> = if nested {
+            groups
+                .iter()
+                .map(|g| {
+                    let source = format!("{source_url}#{g}");
+                    let kids: Vec<LibraryItem> = episodes
+                        .iter()
+                        .filter(|(eg, _)| eg == g)
+                        .map(|(_, c)| c.clone())
+                        .collect();
+                    LibraryItem {
+                        name: g.clone(),
+                        last_idx: old_last.get(&source).copied().unwrap_or(0).min(kids.len().saturating_sub(1)),
+                        source,
+                        kind: MediaKind::Folder,
                         is_local: false,
                         catalog_origin: true,
+                        alternatives: Vec::new(),
                         position: 0.0,
                         duration: 0.0,
-                        last_idx: 0,
                         poster_thumb: None,
                         resume_thumb: None,
-                        children: Vec::new(),
-                    });
-                child.name = match entry.group {
-                    Some(group) => format!("{group} · {}", entry.name),
-                    None => entry.name,
-                };
-                child
-            })
-            .collect();
+                        children: kids,
+                    }
+                })
+                .collect()
+        } else {
+            episodes.into_iter().map(|(_, c)| c).collect()
+        };
         let last_idx = previous_selected
             .and_then(|source| children.iter().position(|child| child.source == source))
             .unwrap_or(0);
@@ -3541,6 +4237,7 @@ impl StreamdApp {
             kind: MediaKind::Folder,
             is_local: false,
             catalog_origin: true,
+            alternatives: Vec::new(),
             position: 0.0,
             duration: 0.0,
             last_idx,
@@ -3580,51 +4277,409 @@ impl StreamdApp {
     }
 
     fn start_open_url(&mut self) {
-        if self.opening || self.url.trim().is_empty() {
+        if self.opening.is_some() || self.url.trim().is_empty() {
             return;
         }
         let trimmed = self.url.trim().to_string();
+        if trimmed.starts_with("magnet:") || reqwest::Url::parse(&trimmed).is_ok_and(|u| u.path().to_ascii_lowercase().ends_with(".torrent")) {
+            self.url.clear();
+            self.torrent_add_magnet(trimmed);
+            return;
+        }
+        if !self.is_catalog_media(&trimmed)
+            && reqwest::Url::parse(&trimmed).is_ok_and(|url| {
+                let path = url.path().to_ascii_lowercase();
+                path.ends_with(".m3u") || path.ends_with(".json")
+            })
+        {
+            self.start_source_import();
+            return;
+        }
         let maybe_path = PathBuf::from(trimmed.strip_prefix("file://").unwrap_or(&trimmed));
         if maybe_path.is_file() {
             self.open_local_path(maybe_path, true);
             return;
         }
 
-        self.opening = true;
+        let resume = self.pending_resume_pos.take();
+        self.open_remote(trimmed, resume, None);
+    }
+
+    fn open_remote(&mut self, source: String, resume: Option<f64>, folder_index: Option<usize>) {
         self.err_msg.clear();
-        let saved_resume = self.pending_resume_pos;
-        self.destroy_active_session();
-        self.pending_resume_pos = saved_resume;
-        self.queue.clear();
-        self.queue_idx = 0;
-        let req = OpenReq {
-            url: trimmed,
-            referer: self.referer.clone(),
-            cookie: self.cookie.clone(),
-            user_agent: self.user_agent.clone(),
-            seed_file: self.seed_file.clone(),
-        };
-        let catalog_media = self.is_catalog_media(&req.url);
+        self.opts_open = false;
+        if !self.player_open {
+            self.destroy_active_session();
+        }
+        let (req, catalog_media) = self.remote_request(source.clone());
         let eng = self.engine.clone();
-        let (tx, rx) = mpsc::channel();
-        self.open_rx = Some(rx);
+        // Rendezvous lets the worker reclaim a resolved session even if the user
+        // cancels just as discovery completes. Only the active receiver can switch.
+        let (tx, result) = mpsc::sync_channel(0);
+        self.opening = Some(PendingOpen {
+
+            source,
+            resume,
+            folder_index,
+            result,
+        });
         std::thread::spawn(move || {
-            let result = if catalog_media {
-                sources::validate_media_url(&req.url).and_then(|_| {
-                    eng.open_catalog(req).map_err(|_| anyhow::anyhow!(
-                        "Source playback failed. Use a direct HTTPS media URL; website embeds, authentication and stream redirects are unsupported."
-                    ))
-                })
-            } else {
-                eng.open(req)
-            };
-            let _ = tx.send(result);
+            if let Err(mpsc::SendError(Ok(engine::Opened::Media(meta)))) =
+                tx.send(eng.resolve(req, catalog_media))
+            {
+                eng.close(&meta.id);
+            }
         });
     }
 
-    fn start_save_offline(&mut self, sess_id: Option<String>, url: String, suggested_name: &str) {
+    fn toggle_cast(&mut self) {
+        if self.cast.take().is_some() {
+            self.cast_msg.clear();
+            return;
+        }
+        match cast::CastReceiver::start("streamd") {
+            Ok(r) => {
+                self.cast_msg = r.discovery_warning.clone().unwrap_or_default();
+                self.cast = Some(r);
+            }
+            Err(e) => self.cast_msg = format!("Cast receiver failed: {e}"),
+        }
+    }
+
+    /// Applies commands from other devices and mirrors player state back to them.
+    fn poll_cast(&mut self, ctx: &egui::Context) {
+        let Some(rcv) = self.cast.as_ref() else {
+            return;
+        };
+        let cmds: Vec<cast::CastCommand> = rcv.rx.try_iter().collect();
+        rcv.set_status(cast::CastStatus {
+            playing: self.player_open,
+            paused: self.snap.paused,
+            position: self.snap.position,
+            duration: self.snap.duration,
+            volume: self.snap.volume,
+            muted: self.snap.muted,
+            uri: self.url.clone(),
+        });
+        for cmd in cmds {
+            match cmd {
+                cast::CastCommand::Play { url, from } => {
+                    self.cast_msg = format!("Casting from {from}");
+                    self.url = url.clone();
+                    self.open_remote(url, None, None);
+                }
+                cast::CastCommand::Ask { url, from } => {
+                    self.cast_ask = Some((url, from));
+                }
+                cast::CastCommand::Pause => {
+                    if let Some(m) = &self.mpv {
+                        m.set_paused(true);
+                    }
+                }
+                cast::CastCommand::Resume => {
+                    if let Some(m) = &self.mpv {
+                        m.set_paused(false);
+                    }
+                }
+                cast::CastCommand::Stop => {
+                    if let Some(m) = &self.mpv {
+                        m.stop();
+                    }
+                }
+                cast::CastCommand::Seek(t) => {
+                    if let Some(m) = &self.mpv {
+                        m.seek_absolute(t);
+                    }
+                }
+                cast::CastCommand::Volume(v) => {
+                    if let Some(m) = &self.mpv {
+                        m.set_volume(v);
+                    }
+                }
+                cast::CastCommand::Mute(want) => {
+                    if want != self.snap.muted {
+                        if let Some(m) = &self.mpv {
+                            m.toggle_mute();
+                        }
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn open_cast_picker(&mut self) {
+        self.cast_scanned = true;
+        self.cast_devices.clear();
+        self.cast_scan = Some(cast_send::discover(
+            Duration::from_secs(5),
+            Some(cast::own_uuid("streamd")),
+        ));
+    }
+
+    fn stop_cast_out(&mut self) {
+        self.cast_out = None;
+        self.cast_mirror = None;
+        self.cast_mirror_rx = None;
+        if let Some(h) = &self.cast_host {
+            h.unpublish();
+        }
+    }
+
+    fn start_cast_out(&mut self, dev: cast_send::Device) {
+        let Some(meta) = self.session.clone() else {
+            return;
+        };
+        if !self.vault_share_ok(vault_ui::Share::Cast) {
+            return;
+        }
+        if self.cast_host.is_none() {
+            match cast_send::MediaHost::start() {
+                Ok(h) => self.cast_host = Some(h),
+                Err(e) => {
+                    self.cast_msg = format!("Can't share video on the network: {e}");
+                    return;
+                }
+            }
+        }
+        // The TV picks a decoder from the file name's extension, so keep the original one.
+        let origin = if meta.media_url.starts_with("sdvault://") {
+            self.title.clone()
+        } else if meta.is_local {
+            meta.media_url.clone()
+        } else {
+            self.session_source.clone()
+        };
+        let leaf = origin.split(['?', '#']).next().unwrap_or("");
+        let leaf = leaf.rsplit(['/', '\\']).next().unwrap_or("");
+        let name = match leaf.rsplit_once('.') {
+            Some((_, ext)) if (2..=4).contains(&ext.len()) => format!("video.{ext}"),
+            _ => "video.mp4".to_string(),
+        };
+        let Some(host) = self.cast_host.as_ref() else {
+            return;
+        };
+        let lan_url = host.publish(&meta.media_url, &name);
+        if let Some(m) = &self.mpv {
+            m.set_paused(true);
+        }
+        self.cast_out = Some(cast_send::CastSession::start(
+            dev,
+            lan_url,
+            name,
+            self.title.clone(),
+            self.snap.position,
+        ));
+    }
+
+    /// Casts the whole display: capture starts in the background, then the TV is pointed at it.
+    fn start_mirror_out(&mut self, dev: cast_send::Device) {
+        if self.cast_host.is_none() {
+            match cast_send::MediaHost::start() {
+                Ok(h) => self.cast_host = Some(h),
+                Err(e) => {
+                    self.cast_msg = format!("Can't share the screen on the network: {e}");
+                    return;
+                }
+            }
+        }
+        self.cast_msg.clear();
+        let (tx, rx) = mpsc::channel();
+        self.cast_mirror_rx = Some(rx);
+        std::thread::spawn(move || {
+            let r = cast_send::ScreenMirror::start().map_err(|e| e.to_string());
+            let _ = tx.send((dev, r));
+        });
+    }
+
+    fn poll_cast_out(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.cast_mirror_rx {
+            match rx.try_recv() {
+                Ok((dev, Ok(mirror))) => {
+                    self.cast_mirror_rx = None;
+                    if let Some(host) = &self.cast_host {
+                        let url = host.publish_dir(&mirror.dir, "index.m3u8");
+                        self.cast_out = Some(cast_send::CastSession::start(
+                            dev,
+                            url,
+                            "screen.m3u8".into(),
+                            "Screen".into(),
+                            0.0,
+                        ));
+                        self.cast_mirror = Some(mirror);
+                    }
+                }
+                Ok((_, Err(e))) => {
+                    self.cast_mirror_rx = None;
+                    self.cast_msg = e;
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
+                Err(mpsc::TryRecvError::Disconnected) => self.cast_mirror_rx = None,
+            }
+        }
+        if let Some(rx) = &self.cast_scan {
+            loop {
+                match rx.try_recv() {
+                    Ok(d) => {
+                        if !self.cast_devices.iter().any(|x| x.id() == d.id()) {
+                            self.cast_devices.push(d);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(200));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.cast_scan = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if self.cast_out.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn cast_overlay(&mut self, ctx: &egui::Context) {
+        // Approval prompt for an unknown DLNA controller.
+        if let Some((url, from)) = self.cast_ask.clone() {
+            let mut decision = None;
+            egui::Area::new(egui::Id::new("cast_ask"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    cast_panel(ui, |ui| {
+                        ui.set_width(300.0);
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("{from} wants to cast here"))
+                                .size(13.0)
+                                .color(Color32::WHITE),
+                        );
+                        let shown: String = url.chars().take(48).collect();
+                        cast_caption(ui, &shown);
+                        ui.add_space(6.0);
+                        if cast_row(ui, 300.0, "Allow", "") {
+                            decision = Some(true);
+                        }
+                        if cast_row(ui, 300.0, "Deny", "") {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            if let Some(allow) = decision {
+                self.cast_ask = None;
+                if allow {
+                    if let Some(r) = &self.cast {
+                        r.trust(&from);
+                    }
+                    self.cast_msg = format!("Casting from {from}");
+                    self.url = url.clone();
+                    self.open_remote(url, None, None);
+                }
+            }
+        }
+    }
+
+    fn poll_open(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.opening.as_ref() else {
+            return;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("Playback worker stopped"))
+            }
+        };
+        let pending = self.opening.take().unwrap();
+        let switching = self.player_open;
+        match result {
+            Ok(engine::Opened::Media(meta)) => {
+                if switching {
+                    self.destroy_active_session();
+                }
+                self.url = pending.source;
+                self.pending_resume_pos = pending.resume;
+                if let Some(index) = pending.folder_index {
+                    self.folder_carousel_target = index;
+                    self.folder_carousel_pos = index as f32;
+                }
+                self.queue.clear();
+                self.queue_idx = 0;
+                self.activate_session(meta, true);
+                if switching {
+                    self.expand_t = 1.0;
+                    self.morph_start = Instant::now() - Duration::from_secs(2);
+                    self.pending_video_fade = true;
+                }
+            }
+            Ok(engine::Opened::Page(page)) => {
+                self.add_remote_catalog(page);
+                self.step_media_queue(0, false, ctx);
+            }
+            Err(error) => {
+                self.err_msg = error.to_string();
+                if switching {
+                    self.url.clone_from(&self.session_source);
+                    self.flash("Could not open selection");
+                    self.hud_until = Instant::now() + Duration::from_secs(3);
+                }
+            }
+        }
+    }
+
+    fn save_current_offline(&mut self) {
+        if !self.session.as_ref().is_some_and(|m| !m.is_local) {
+            return;
+        }
+        if self.snap.is_live {
+            self.flash("Live streams can't be saved");
+            return;
+        }
+        let title = self.title.clone();
+        self.start_save_offline(self.session.clone(), self.session_source.clone(), &title);
+    }
+
+    fn offline_action(&mut self, ui: &mut egui::Ui) {
+        let label = self.offline_save_pct.map_or_else(
+            || "Save Offline".to_owned(),
+            |p| format!("Saving {:.0}%", p * 100.0),
+        );
+        if more_options_row(ui, 138.0, &label) && self.offline_save_rx.is_none() {
+            self.save_current_offline();
+        }
+    }
+
+    fn start_save_offline(
+        &mut self,
+        session: Option<SessionMeta>,
+        url: String,
+        suggested_name: &str,
+    ) {
         if self.offline_save_rx.is_some() || url.trim().is_empty() {
             return;
+        }
+        let mut url = url;
+        let mut session = session.or_else(|| {
+            self.session
+                .clone()
+                .filter(|m| !m.is_local && self.session_source == url)
+        });
+        if let Some(meta) = session.as_mut().filter(|s| s.id.starts_with("ytdl_")) {
+            if let Some(mpv) = self.mpv.as_ref().filter(|m| m.playlist_count() > 1) {
+                let Some(current) = mpv.playlist_media_url() else {
+                    self.flash("No downloadable URL for this playlist item");
+                    return;
+                };
+                url = current.clone();
+                meta.media_url = current;
+            }
         }
         let clean_stem: String = suggested_name
             .chars()
@@ -3634,9 +4689,12 @@ impl StreamdApp {
             })
             .take(80)
             .collect();
+        let audio_only = offline::audio_only();
         let default_name = if clean_stem.trim().is_empty() {
-            "video.mp4".to_string()
-        } else if clean_stem.contains('.') {
+            if audio_only { "audio.m4a".to_string() } else { "video.mp4".to_string() }
+        } else if audio_only && !is_audio_ext(Path::new(&clean_stem)) {
+            format!("{}.m4a", clean_stem.trim_end_matches(".mp4"))
+        } else if is_audio_ext(Path::new(&clean_stem)) || is_video_ext(Path::new(&clean_stem)) {
             clean_stem
         } else {
             format!("{clean_stem}.mp4")
@@ -3645,21 +4703,66 @@ impl StreamdApp {
             .set_file_name(&default_name)
             .save_file()
         {
-            let req = OpenReq {
-                url,
-                referer: self.referer.clone(),
-                cookie: self.cookie.clone(),
-                user_agent: self.user_agent.clone(),
-                seed_file: self.seed_file.clone(),
-            };
-            let (tx, rx) = mpsc::channel();
-            self.offline_save_rx = Some(rx);
-            self.offline_save_pct = Some(0.0);
-            self.engine.save_offline(sess_id, req, dest, tx);
+            let (req, catalog) = self.remote_request(url);
+            if !offline::Job::remember(&req, &dest, catalog) {
+                self.flash("Could not checkpoint download; keep Streamd open");
+            }
+            self.launch_save(session, req, catalog, dest);
         }
     }
 
+    fn launch_save(
+        &mut self,
+        session: Option<SessionMeta>,
+        req: OpenReq,
+        catalog: bool,
+        dest: PathBuf,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.offline_save_rx = Some(rx);
+        self.offline_save_pct = Some(0.0);
+        self.offline_dest = Some(dest.clone());
+        self.engine.save_offline(session, req, catalog, dest, tx);
+    }
+
+    fn register_download(&mut self, dest: PathBuf) {
+        let source = dest.to_string_lossy().into_owned();
+        if !dest.is_file() || self.library.iter().any(|item| item.source == source) {
+            return;
+        }
+        let name = dest
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.library.push(LibraryItem {
+            name,
+            source,
+            is_local: true,
+            kind: if is_audio_ext(&dest) {
+                MediaKind::Audio
+            } else {
+                MediaKind::Video
+            },
+            position: 0.0,
+            duration: 0.0,
+            last_idx: 0,
+            poster_thumb: None,
+            resume_thumb: None,
+            children: Vec::new(),
+            catalog_origin: false,
+            alternatives: Vec::new(),
+        });
+        self.save_library();
+    }
+
     fn open_local_path(&mut self, path: PathBuf, discover_siblings: bool) {
+        if self.open_special(&path) {
+            return;
+        }
+        if self.import_playlist_file(&path) {
+            return;
+        }
         self.err_msg.clear();
         let saved_resume = self.pending_resume_pos;
         self.destroy_active_session();
@@ -3673,6 +4776,87 @@ impl StreamdApp {
             Ok(meta) => self.activate_session(meta, discover_siblings),
             Err(e) => self.err_msg = e.to_string(),
         }
+    }
+
+    /// Opens a server-hosted video just long enough to take one frame, then caches it.
+    fn spawn_remote_thumb(&self, key: String, source: String, alternatives: Vec<String>, position: f64, ctx: &egui::Context) {
+        let eng = self.engine.clone();
+        let tx = self.card_thumb_tx.clone();
+        let egui_ctx = ctx.clone();
+        REMOTE_THUMBS_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let mut frame = None;
+            // archive-style servers can be slow to answer the first time; try twice.
+            for _ in 0..2 {
+                let req = engine::OpenReq { url: source.clone(), alternatives: alternatives.clone(), ..Default::default() };
+                frame = eng.resolve(req, true).ok().and_then(|opened| match opened {
+                    engine::Opened::Media(meta) => {
+                        let gen = Arc::new(AtomicU64::new(1));
+                        let sec = if position > 1.0 { position as u64 } else { 6 };
+                        let jpeg = eng.fetch_thumb(&meta, sec, 480, &gen, 1);
+                        eng.close(&meta.id);
+                        jpeg
+                    }
+                    _ => None,
+                });
+                if frame.is_some() {
+                    break;
+                }
+            }
+            REMOTE_THUMBS_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(jpeg) = frame {
+                if let Ok(img) = image::load_from_memory(&jpeg) {
+                    let rgba = img.to_rgba8();
+                    let ci = ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    );
+                    save_cached_thumb_async(key.clone(), true, &ci);
+                    let _ = tx.send((key, true, ci));
+                    egui_ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    /// Downloads every logo in the background so thumbnails are already on disk by the time you
+    /// scroll to them. Four at a time; each one is checked against the public-address policy.
+    fn prefetch_logos(&self, jobs: Vec<(String, String)>) {
+        let todo: std::collections::VecDeque<(String, String)> = jobs
+            .into_iter()
+            .filter(|(src, _)| !secure::exists(&thumb_cache_path(src, true)))
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        let queue = Arc::new(std::sync::Mutex::new(todo));
+        for _ in 0..4 {
+            let queue = queue.clone();
+            let done = self.logo_ready.clone();
+            std::thread::spawn(move || loop {
+                let Some((src, logo)) = queue.lock().unwrap().pop_front() else { break };
+                if let Some(ci) = fetch_logo_tile(&logo) {
+                    save_thumb_sync(&src, &ci);
+                    done.lock().unwrap().push(src);
+                }
+            });
+        }
+    }
+
+    /// Fetches a channel logo from its public HTTPS address and turns it into a 16:9 thumbnail.
+    fn spawn_logo_poster(&self, source_key: String, logo: String, ctx: &egui::Context) {
+        let tx = self.card_thumb_tx.clone();
+        let egui_ctx = ctx.clone();
+        LOGO_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let ci = fetch_logo_tile(&logo);
+            LOGO_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(ci) = ci {
+                save_cached_thumb_async(source_key.clone(), true, &ci);
+                let _ = tx.send((source_key, true, ci));
+                egui_ctx.request_repaint();
+            }
+        });
     }
 
     fn spawn_youtube_poster(&self, source_key: String, ctx: &egui::Context) {
@@ -3698,20 +4882,27 @@ impl StreamdApp {
     fn spawn_card_thumb(
         &self,
         source_key: String,
-        sess_id: String,
-        local_path: Option<String>,
+        source: CardSource,
         at_sec: u64,
         is_poster: bool,
         ctx: &egui::Context,
     ) {
+        if vault_ui::is_vault_source(&source_key) {
+            return;
+        }
         let eng = self.engine.clone();
         let tx = self.card_thumb_tx.clone();
         let egui_ctx = ctx.clone();
         let dummy_gen = Arc::new(AtomicU64::new(1));
         std::thread::spawn(move || {
-            if let Some(jpeg) =
-                eng.fetch_thumb(&sess_id, local_path.as_deref(), at_sec, 960, &dummy_gen, 1)
-            {
+            let meta = match source {
+                CardSource::Session(meta) => meta,
+                CardSource::Local(path) => match eng.open_local(path.into()) {
+                    Ok(meta) => meta,
+                    Err(_) => return,
+                },
+            };
+            if let Some(jpeg) = eng.fetch_thumb(&meta, at_sec, 960, &dummy_gen, 1) {
                 if let Ok(img) =
                     image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
                 {
@@ -3764,7 +4955,11 @@ impl StreamdApp {
     }
 
     fn activate_session(&mut self, meta: SessionMeta, add_to_home: bool) {
-        let (t, y) = clean_title(&meta.name);
+        let (t, y) = if meta.page_origin.is_some() {
+            (meta.name.clone(), None)
+        } else {
+            clean_title(&meta.name)
+        };
         self.title = t.clone();
         self.year = y;
         self.sub_query = t.clone();
@@ -3799,10 +4994,14 @@ impl StreamdApp {
         };
         self.session_source = source.clone();
         let in_search_now = self.search_open && !self.search_query.trim().is_empty();
-        if add_to_home && !source.is_empty() && self.active_folder.is_none() && !in_search_now {
+        let guest_of_party = self.pu.party.as_ref().is_some_and(|p| !p.is_host());
+        if add_to_home && !source.is_empty() && self.active_folder.is_none() && !in_search_now && !guest_of_party {
             if let Some(pos_idx) = self.library.iter().position(|x| x.source == source) {
                 self.carousel_target = pos_idx + 1;
-                let it = &self.library[pos_idx];
+                let it = &mut self.library[pos_idx];
+                if meta.page_origin.is_some() {
+                    it.name.clone_from(&t);
+                }
                 self.morph_tex = it.resume_thumb.clone().or_else(|| it.poster_thumb.clone());
             } else {
                 self.library.insert(
@@ -3811,6 +5010,7 @@ impl StreamdApp {
                         name: t,
                         source: source.clone(),
                         catalog_origin: self.is_catalog_media(&source),
+                        alternatives: Vec::new(),
                         kind: if is_audio {
                             MediaKind::Audio
                         } else {
@@ -3842,7 +5042,11 @@ impl StreamdApp {
         }
 
         if let Some(mpv) = &self.mpv {
-            mpv.load_url_at(&meta.media_url, self.pending_resume_pos);
+            mpv.load_url_at(
+                &meta.media_url,
+                self.pending_resume_pos,
+                meta.page_origin.as_deref(),
+            );
         }
         // Cache inspection may probe/decode audio; keep it off the render thread.
         let resume_position = self.pending_resume_pos.unwrap_or(0.0).max(0.0);
@@ -3945,7 +5149,37 @@ impl StreamdApp {
         }
     }
 
+    fn remember_playback(&mut self) {
+        if self.session_source.is_empty() || self.session.is_none() {
+            return;
+        }
+        let title = &self.title;
+        for root in &mut self.library {
+            let mut update = |item: &mut LibraryItem| {
+                if item.source != self.session_source || item.kind == MediaKind::Folder {
+                    return;
+                }
+                if !title.is_empty() {
+                    item.name.clone_from(title);
+                }
+                if self.snap.duration > 0.0 && !self.snap.is_live {
+                    item.position = self.snap.position.clamp(0.0, self.snap.duration);
+                    item.duration = self.snap.duration;
+                }
+                self.morph_tex = item
+                    .resume_thumb
+                    .clone()
+                    .or_else(|| item.poster_thumb.clone());
+            };
+            update(root);
+            for child in &mut root.children {
+                update(child);
+            }
+        }
+    }
+
     fn begin_close_morph(&mut self, ctx: &egui::Context) {
+        self.opening = None;
         if self.mini_player {
             self.set_mini_player(false, ctx);
         }
@@ -3967,48 +5201,9 @@ impl StreamdApp {
         };
         self.snap.position = exact_pos;
 
-        // Always persist position, duration & title for BOTH top-level items AND folder children!
         let src = self.session_source.clone();
-        if !src.is_empty() {
-            let mut updated = false;
-            for item in &mut self.library {
-                if item.source == src {
-                    if !self.snap.media_title.is_empty() {
-                        item.name = self.snap.media_title.clone();
-                    } else if !self.title.is_empty() {
-                        item.name = self.title.clone();
-                    }
-                    if self.snap.duration > 0.0 && !self.snap.is_live {
-                        item.position = exact_pos.min(self.snap.duration);
-                        item.duration = self.snap.duration;
-                    }
-                    self.morph_tex = item
-                        .resume_thumb
-                        .clone()
-                        .or_else(|| item.poster_thumb.clone());
-                    updated = true;
-                }
-                for ch in &mut item.children {
-                    if ch.source == src {
-                        if !self.snap.media_title.is_empty() {
-                            ch.name = self.snap.media_title.clone();
-                        } else if !self.title.is_empty() {
-                            ch.name = self.title.clone();
-                        }
-                        if self.snap.duration > 0.0 && !self.snap.is_live {
-                            ch.position = exact_pos.min(self.snap.duration);
-                            ch.duration = self.snap.duration;
-                        }
-                        self.morph_tex =
-                            ch.resume_thumb.clone().or_else(|| ch.poster_thumb.clone());
-                        updated = true;
-                    }
-                }
-            }
-            if updated {
-                self.save_library();
-            }
-        }
+        self.remember_playback();
+        self.save_library();
 
         if self.is_audio_session {
             // Audio tracks already have their album art; no mpv video screenshot needed!
@@ -4030,6 +5225,13 @@ impl StreamdApp {
     }
 
     fn current_media_title(&self) -> Option<String> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.page_origin.is_some())
+        {
+            return Some(self.title.clone());
+        }
         if !self.snap.media_title.trim().is_empty() {
             return Some(self.snap.media_title.trim().to_string());
         }
@@ -4041,7 +5243,7 @@ impl StreamdApp {
     }
 
     fn finish_close_to_home(&mut self) {
-        // Keep session & .part alive in background while browsing Cover Flow (wiped on new video or exit)
+        // Keep the active session warm while browsing Cover Flow.
         // AND keep any active AI dubbing job running in background so the user can watch another movie!
         if self.ai.pipeline_rx.is_some()
             && self.ai.active_job_source.as_deref() == Some(self.session_source.as_str())
@@ -4068,6 +5270,12 @@ impl StreamdApp {
     }
 
     fn destroy_active_session(&mut self) {
+        self.stop_cast_out();
+        self.opening = None;
+        self.remember_playback();
+        if self.ai.pipeline_rx.is_none() {
+            secure::reseal_idle();
+        }
         // Discard pending imports before another media operation changes library context.
         // The bounded network worker can finish, but its result cannot navigate the new session.
         self.source_rx = None;
@@ -4114,6 +5322,12 @@ impl StreamdApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() && self.session.is_none() {
+            let paths: Vec<PathBuf> = dropped.iter().filter_map(|f| f.path.clone()).collect();
+            if self.vault_take_drop(&paths, ctx) {
+                return;
+            }
+        }
         let mut videos = Vec::new();
         let mut photos = Vec::new();
         for f in dropped {
@@ -4157,45 +5371,47 @@ impl StreamdApp {
     }
 
     fn request_thumb(&mut self, bucket: u64, ctx: &egui::Context) {
-        if let Some(tex) = self.thumb_cache.get(&bucket) {
-            self.active_thumb = Some((bucket, tex.clone()));
-            self.last_thumb_bucket = bucket as i64;
+        if self.last_thumb_bucket == bucket as i64
+            && !self.thumb_retry.is_some_and(|t| Instant::now() >= t)
+        {
             return;
-        }
-        if self.last_thumb_bucket == bucket as i64 {
-            return;
-        }
-        if let Some((b, _)) = &self.active_thumb {
-            if b.abs_diff(bucket) > 30 {
-                self.active_thumb = None;
-            }
         }
         self.last_thumb_bucket = bucket as i64;
-        let Some(sess) = &self.session else { return };
-        let id = sess.id.clone();
-        let local_path = sess.is_local.then(|| sess.media_url.clone());
-        let eng = self.engine.clone();
+        self.thumb_retry = None;
         let gen_arc = self.thumb_gen.clone();
         let my_gen = gen_arc.fetch_add(1, Relaxed) + 1;
+        self.active_thumb = self
+            .thumb_cache
+            .get(&bucket)
+            .map(|tex| (bucket, tex.clone()));
+        if self.active_thumb.is_some() {
+            return;
+        }
+        let Some(meta) = self.session.clone() else {
+            return;
+        };
+        let eng = self.engine.clone();
         let tx = self.thumb_tx.clone();
         let egui_ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            if let Some(jpeg) =
-                eng.fetch_thumb(&id, local_path.as_deref(), bucket, 260, &gen_arc, my_gen)
-            {
-                if gen_arc.load(Relaxed) != my_gen {
-                    return;
-                }
-                if let Ok(img) =
-                    image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
-                {
+            let image = eng
+                .fetch_thumb(&meta, bucket, 260, &gen_arc, my_gen)
+                .and_then(|jpeg| {
+                    image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).ok()
+                })
+                .map(|img| {
                     let rgba = img.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
-                    let ci = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    let _ = tx.send((bucket, ci));
-                    egui_ctx.request_repaint();
-                }
+                    ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                });
+            if gen_arc.load(Relaxed) == my_gen {
+                let _ = tx.send(ThumbResult {
+                    generation: my_gen,
+                    bucket,
+                    image,
+                });
+                egui_ctx.request_repaint();
             }
         });
     }
@@ -4203,6 +5419,16 @@ impl StreamdApp {
     /// Collects keyboard actions inside `ctx.input`, then dispatches viewport commands OUTSIDE
     /// to prevent egui RwLock deadlocks on macOS fullscreen toggles.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.player_open && self.opening.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.opening = None;
+            self.url.clone_from(&self.session_source);
+            self.flash("Switch cancelled");
+            return;
+        }
+        if self.player_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+            self.save_current_offline();
+            return;
+        }
         // Esc must always leave a stuck load, even if a text box (e.g. the URL field the stream
         // was opened from) still holds keyboard focus. No in-player text field exists before
         // the media has loaded, so this cannot hijack typing.
@@ -4377,15 +5603,23 @@ impl StreamdApp {
     /// Renders the real Cover Flow stage into `ui` (used both as the Home screen AND live behind
     /// Video/Photo open/close morphs so reflections, blur, and labels NEVER pop or reload!).
     fn paint_home_stage(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, interactive: bool) {
+        if self.grid_mode {
+            self.paint_grid_stage(ctx, ui);
+            return;
+        }
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        let bg_fill = self.bg_surface.solid.unwrap_or(BG);
+        let bg_media = self
+            .bg_surface
+            .current_tex(ctx)
+            .map(|wp| bg_media_info(ctx.screen_rect(), wp));
         let in_search = self.search_open && !self.search_query.trim().is_empty();
         let in_folder = if in_search { None } else { self.active_folder };
 
         let items_slice: Vec<LibraryItem> = if in_search {
             search_library(&self.library, self.search_query.trim())
         } else if let Some(fi) = in_folder {
-            self.library
-                .get(fi)
+            self.folder_ref(fi)
                 .map(|f| f.children.clone())
                 .unwrap_or_default()
         } else {
@@ -4518,19 +5752,15 @@ impl StreamdApp {
                         CornerRadius::ZERO,
                         Color32::from_rgba_unmultiplied(255, 255, 255, top_a),
                     );
-                    paint_frosted(
+                    paint_reflection_finish(
                         ui.painter(),
                         &self.blur,
                         rr,
-                        [0.055, 0.055, 0.059, 0.35],
+                        bg_fill,
+                        bg_media,
+                        self.soft_reflection_edges,
+                        0.35,
                         1.0,
-                        false,
-                    );
-                    paint_fade_v(
-                        ui.painter(),
-                        rr,
-                        Color32::from_rgba_unmultiplied(14, 14, 15, 110),
-                        BG,
                     );
                 }
 
@@ -4625,19 +5855,15 @@ impl StreamdApp {
                             Rect::from_min_max(Pos2::new(0.0, 1.0), Pos2::new(1.0, 0.58)),
                             Color32::from_rgba_unmultiplied(255, 255, 255, tint_a),
                         );
-                        paint_frosted(
+                        paint_reflection_finish(
                             ui.painter(),
                             &self.blur,
                             rr,
-                            [0.055, 0.055, 0.059, 0.36],
+                            bg_fill,
+                            bg_media,
+                            self.soft_reflection_edges,
+                            0.36,
                             1.0,
-                            false,
-                        );
-                        paint_fade_v(
-                            ui.painter(),
-                            rr,
-                            Color32::from_rgba_unmultiplied(14, 14, 15, 110),
-                            BG,
                         );
                     }
                 }
@@ -4918,6 +6144,7 @@ impl StreamdApp {
                     Pos2::new(full_rect.center().x, full_rect.center().y - 34.0),
                     Vec2::new(card_w, card_h),
                 );
+                let card_box = if self.grid_mode { self.grid_origin.unwrap_or(card_box) } else { card_box };
 
                 // Smooth crossfade from previous photo on Next/Prev & Slideshow (zero re-morph!)
                 if let Some(ptex) = &prev_tex_opt {
@@ -5256,6 +6483,9 @@ impl StreamdApp {
     }
 
     fn draw_home(&mut self, ctx: &egui::Context) {
+        if self.active_folder.is_none() {
+            self.active_sub = None;
+        }
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         let in_search = self.search_open && !self.search_query.trim().is_empty();
         let in_folder = if in_search { None } else { self.active_folder };
@@ -5293,7 +6523,7 @@ impl StreamdApp {
         let total_cards = if in_search {
             search_matches.len()
         } else if let Some(fi) = in_folder {
-            self.library.get(fi).map_or(0, |f| f.children.len())
+            self.folder_ref(fi).map_or(0, |f| f.children.len())
         } else {
             1 + self.library.len()
         };
@@ -5319,20 +6549,19 @@ impl StreamdApp {
         let mut exit_folder = false;
         let mut remove_idx: Option<usize> = None;
         let can_dismiss = !in_search && (in_folder.is_some() || *c_target > 0);
-        let typing = ctx.wants_keyboard_input();
+        // While Settings is open, the wheel and arrow keys must not move the cards behind it.
+        let settings_up = self.settings_open || self.settings_t > 0.02;
+        let typing = ctx.wants_keyboard_input() || settings_up || self.grid_mode;
         if total_cards > 0 {
             ctx.input(|i| {
                 if i.key_pressed(Key::Escape) {
-                    if self.hub.open {
-                        // The Engine screen handles Esc itself (drawer first, then the screen).
-                    } else if self.ai_modal_open {
+                    if self.ai_modal_open {
                         self.ai_modal_open = false;
                         self.ai.delete_all_armed = false;
                     } else if self.source_rx.is_some() {
                         self.source_rx = None;
-                    } else if self.opening {
-                        self.opening = false;
-                        self.open_rx = None;
+                    } else if self.opening.is_some() {
+                        self.opening = None;
                     } else if self.clear_confirm_since.is_some() {
                         self.clear_confirm_since = None;
                         self.clear_confirm_clicks = 0;
@@ -5369,7 +6598,7 @@ impl StreamdApp {
                     } else {
                         i.raw_scroll_delta.y
                     };
-                    if scroll.abs() > 0.5 {
+                    if !settings_up && !self.grid_mode && scroll.abs() > 0.5 {
                         self.scroll_accum += scroll;
                         if self.last_scroll_step.elapsed() >= Duration::from_millis(260) {
                             if self.scroll_accum < -38.0 && *c_target + 1 < total_cards {
@@ -5392,8 +6621,9 @@ impl StreamdApp {
         }
         if exit_folder {
             if let Some(fi) = in_folder {
-                if let Some(f) = self.library.get_mut(fi) {
-                    f.last_idx = self.folder_carousel_target;
+                let fct = self.folder_carousel_target;
+                if let Some(f) = self.folder_mut(fi) {
+                    f.last_idx = fct;
                     if let Some(cur_ch) = f.children.get(f.last_idx) {
                         if let Some(t) = cur_ch
                             .resume_thumb
@@ -5405,7 +6635,7 @@ impl StreamdApp {
                     }
                 }
             }
-            self.active_folder = None;
+            self.leave_folder_level(in_folder);
             self.folder_entered_at = Instant::now();
             self.card_menu_idx = None;
             self.card_menu_visual_idx = None;
@@ -5524,22 +6754,21 @@ impl StreamdApp {
 
         let mut open_item: Option<(LibraryItem, bool, bool)> = None; // (item, start_over, start_slideshow)
         let mut enter_folder_idx: Option<usize> = None;
+        let mut vault_req: Option<(u8, usize)> = None; // (0 lock, 1 add files, 2 lock now, 3 change password, 4 delete)
+        let mut enter_sub_idx: Option<usize> = None;
         let mut pick_any_clicked = false;
         let mut new_target: Option<usize> = None;
         let mut reveal_path_val: Option<String> = None;
         let mut add_to_home_item: Option<LibraryItem> = None;
         let mut start_remove_idx: Option<usize> = None;
         let mut menu_card_rect: Option<Rect> = None;
-        let mut settings_panel_rect: Option<Rect> = None;
-        let mut settings_btn_rect: Option<Rect> = None;
         let mut ai_modal_box_rect: Option<Rect> = None;
 
         // Snapshot visible items & lazily hydrate thumbnails for ALL scrolled items (even in 700+ item folders!)
         let items_slice: Vec<LibraryItem> = if in_search {
             search_matches
         } else if let Some(fi) = in_folder {
-            self.library
-                .get(fi)
+            self.folder_ref(fi)
                 .map(|f| f.children.clone())
                 .unwrap_or_default()
         } else {
@@ -5588,14 +6817,24 @@ impl StreamdApp {
         if any_thumb_anim {
             ctx.request_repaint();
         }
-        let folder_header = in_folder
-            .and_then(|fi| self.library.get(fi))
-            .map(|f| (f.name.clone(), f.children.len()));
+        let folder_header = in_folder.and_then(|fi| {
+            let parent = self.library.get(fi)?;
+            let f = self.folder_ref(fi)?;
+            let name = if std::ptr::eq(parent, f) {
+                f.name.clone()
+            } else {
+                format!("{}  \u{203a}  {}", parent.name, f.name)
+            };
+            Some((name, f.children.len()))
+        });
 
         let bg_fill = self.bg_surface.solid.unwrap_or(BG);
         let bg_tex_opt = self.bg_surface.current_tex(ctx).cloned();
         let card_tex_opt = self.card_surface.current_tex(ctx).cloned();
         let has_bg_media = bg_tex_opt.is_some();
+        let bg_media = bg_tex_opt
+            .as_ref()
+            .map(|wp| bg_media_info(ctx.screen_rect(), wp));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bg_fill))
@@ -5623,6 +6862,23 @@ impl StreamdApp {
                 let cx = rect.center().x;
                 let cy = rect.center().y - 34.0;
                 let scale = (rect.width() / 960.0).clamp(0.85, 1.35);
+                // Right-click on empty space: new folder, add a torrent, or the open locked folder's own menu.
+                // Registered first, so every card and tile above it still gets its own clicks.
+                let bg_resp = ui.interact(rect, egui::Id::new("home_bg"), Sense::click());
+                if bg_resp.secondary_clicked() && !in_search && self.vui.dlg_is_none() && !settings_up {
+                    let scope = match in_folder {
+                        None => Some(torrent_ui::Scope::Home),
+                        Some(fi) => self
+                            .library
+                            .get(fi)
+                            .filter(|f| vault_ui::folder_id(&f.source).is_some_and(vault_store::is_open))
+                            .map(|f| torrent_ui::Scope::Vault(f.source.clone())),
+                    };
+                    if let Some(scope) = scope {
+                        self.card_menu_idx = None;
+                        self.tor.menu = Some((bg_resp.interact_pointer_pos().unwrap_or(rect.center()), scope, Instant::now()));
+                    }
+                }
 
                 // Folder breadcrumb bar when inside an isolated folder!
                 if let Some((fname, count)) = &folder_header {
@@ -5634,8 +6890,9 @@ impl StreamdApp {
                         ui.horizontal(|ui| {
                             if icon_btn(ui, Vec2::new(28.0, 28.0), draw_back).clicked() {
                                 if let Some(fi) = in_folder {
-                                    if let Some(f) = self.library.get_mut(fi) {
-                                        f.last_idx = self.folder_carousel_target;
+                                    let fct = self.folder_carousel_target;
+                                    if let Some(f) = self.folder_mut(fi) {
+                                        f.last_idx = fct;
                                         if let Some(cur_ch) = f.children.get(f.last_idx) {
                                             if let Some(t) = cur_ch
                                                 .resume_thumb
@@ -5647,7 +6904,7 @@ impl StreamdApp {
                                         }
                                     }
                                 }
-                                self.active_folder = None;
+                                self.leave_folder_level(in_folder);
                                 self.folder_entered_at = Instant::now();
                                 self.card_menu_idx = None;
                                 self.card_menu_visual_idx = None;
@@ -5668,8 +6925,13 @@ impl StreamdApp {
                                         .on_hover_text("Refetch this catalog; matching items retain playback progress")
                                         .clicked()
                                     {
-                                        self.url = source;
-                                        self.start_source_import();
+                                        let local = PathBuf::from(&source);
+                                        if local.is_file() {
+                                            self.import_playlist_file(&local);
+                                        } else {
+                                            self.url = source;
+                                            self.start_source_import();
+                                        }
                                     }
                                 } else if icon_btn(ui, Vec2::new(28.0, 28.0), draw_play)
                                     .on_hover_text("Play Slideshow")
@@ -5707,7 +6969,7 @@ impl StreamdApp {
                     (r, dim)
                 };
 
-                let mut order: Vec<usize> = (0..total_cards).collect();
+                let mut order: Vec<usize> = if self.grid_mode { Vec::new() } else { (0..total_cards).collect() };
                 order.sort_by(|&a, &b| {
                     let da = (a as f32 - cur_pos).abs();
                     let db = (b as f32 - cur_pos).abs();
@@ -5773,7 +7035,7 @@ impl StreamdApp {
                                     bg_fill.b() as f32 / 255.0,
                                     if has_bg_media { 0.25 } else { 0.35 },
                                 ],
-                                1.0,
+                                refl_enter,
                                 false,
                             );
                             if !has_bg_media {
@@ -5784,9 +7046,10 @@ impl StreamdApp {
                                         bg_fill.r(),
                                         bg_fill.g(),
                                         bg_fill.b(),
-                                        if self.soft_reflection_edges { 135 } else { 110 },
+                                        ((if self.soft_reflection_edges { 135.0 } else { 110.0 })
+                                            * refl_enter) as u8,
                                     ),
-                                    bg_fill,
+                                    scale_alpha(bg_fill, refl_enter),
                                 );
                                 if self.soft_reflection_edges {
                                     let ew = rr.width() * 0.22;
@@ -5799,7 +7062,7 @@ impl StreamdApp {
                                     paint_fade_h(
                                         ui.painter(),
                                         Rect::from_min_size(rr.min, Vec2::new(ew, rr.height())),
-                                        bg_fill,
+                                        scale_alpha(bg_fill, refl_enter),
                                         clear_bg,
                                     );
                                     paint_fade_h(
@@ -5809,9 +7072,11 @@ impl StreamdApp {
                                             Vec2::new(ew, rr.height()),
                                         ),
                                         clear_bg,
-                                        bg_fill,
+                                        scale_alpha(bg_fill, refl_enter),
                                     );
                                 }
+                            } else if let Some(media) = bg_media {
+                                paint_media_fade(ui.painter(), rr, media, bg_fill, self.soft_reflection_edges, refl_enter);
                             }
                         } else if let Some(item) = item_for(idx) {
                             let blend = self
@@ -5847,6 +7112,10 @@ impl StreamdApp {
                                 };
                                 let vis_mult = rem_fade * refl_enter;
                                 let tint_a = ((1.0 - dim) * 115.0 * vis_mult) as u8;
+                                // One factor for every layer of this reflection (picture, blur and
+                                // soft edges). It is exactly 1.0 when nothing is animating, so the
+                                // resting look is unchanged; only open/close fades use it.
+                                let fx = vis_mult.clamp(0.0, 1.0);
                                 if tint_a > 2 {
                                     let uv = Rect::from_min_max(
                                         Pos2::new(0.0, 1.0),
@@ -5892,7 +7161,7 @@ impl StreamdApp {
                                             bg_fill.b() as f32 / 255.0,
                                             if has_bg_media { 0.25 } else { 0.36 },
                                         ],
-                                        1.0,
+                                        fx,
                                         false,
                                     );
                                     if !has_bg_media {
@@ -5903,9 +7172,10 @@ impl StreamdApp {
                                                 bg_fill.r(),
                                                 bg_fill.g(),
                                                 bg_fill.b(),
-                                                if self.soft_reflection_edges { 135 } else { 110 },
+                                                ((if self.soft_reflection_edges { 135.0 } else { 110.0 })
+                                                    * fx) as u8,
                                             ),
-                                            bg_fill,
+                                            scale_alpha(bg_fill, fx),
                                         );
                                         if self.soft_reflection_edges {
                                             let ew = fit_rr.width() * 0.22;
@@ -5921,7 +7191,7 @@ impl StreamdApp {
                                                     fit_rr.min,
                                                     Vec2::new(ew, fit_rr.height()),
                                                 ),
-                                                bg_fill,
+                                                scale_alpha(bg_fill, fx),
                                                 clear_bg,
                                             );
                                             paint_fade_h(
@@ -5931,24 +7201,39 @@ impl StreamdApp {
                                                     Vec2::new(ew, fit_rr.height()),
                                                 ),
                                                 clear_bg,
-                                                bg_fill,
+                                                scale_alpha(bg_fill, fx),
                                             );
                                         }
+                                    } else if let Some(media) = bg_media {
+                                        paint_media_fade(ui.painter(), fit_rr, media, bg_fill, self.soft_reflection_edges, fx);
                                     }
                                 }
                             } else if refl_enter > 0.02 {
-                                let top_a = ((1.0 - dim) * 42.0 * refl_enter) as u8;
-                                paint_fade_v(
-                                    ui.painter(),
-                                    rr,
-                                    Color32::from_rgba_unmultiplied(
-                                        CARD_DARK.r(),
-                                        CARD_DARK.g(),
-                                        CARD_DARK.b(),
-                                        top_a,
-                                    ),
-                                    Color32::TRANSPARENT,
+                                // No picture yet: reflect the placeholder tile with the same blur,
+                                // floor fade and soft edges a loaded card gets.
+                                let ph_rr = Rect::from_min_size(
+                                    Pos2::new(cr.left(), cr.bottom() + 2.0),
+                                    Vec2::new(cr.width(), ref_h),
                                 );
+                                let fx = refl_enter.clamp(0.0, 1.0);
+                                let a = ((1.0 - dim) * 115.0 * fx) as u8;
+                                if a > 2 {
+                                    ui.painter().rect_filled(
+                                        ph_rr,
+                                        CornerRadius::ZERO,
+                                        Color32::from_rgba_unmultiplied(38, 38, 42, a),
+                                    );
+                                    paint_reflection_finish(
+                                        ui.painter(),
+                                        &self.blur,
+                                        ph_rr,
+                                        bg_fill,
+                                        bg_media,
+                                        self.soft_reflection_edges,
+                                        0.36,
+                                        fx,
+                                    );
+                                }
                             }
                         }
                     }
@@ -6128,16 +7413,18 @@ impl StreamdApp {
                                     {
                                         self.show_hdrs = !self.show_hdrs;
                                     }
-                                    if ui.add_enabled(
-                                        self.source_rx.is_none() && !self.url.trim().is_empty(),
-                                        egui::Button::new(egui::RichText::new("Add source").size(12.5).color(ink_opt))
-                                            .frame(false).fill(Color32::TRANSPARENT),
-                                    ).on_hover_text("Import a public HTTPS M3U or JSON catalog. URLs are saved locally, not encrypted. No website scripts or logos are loaded. Native playback is not a security sandbox.")
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("New locked folder").size(12.5).strong().color(ink_opt))
+                                                .frame(false)
+                                                .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .clicked()
                                     {
-                                        self.start_source_import();
+                                        self.vui.ask(vault_ui::Dlg::New);
                                     }
-                                    if self.opening || self.source_rx.is_some() {
+                                    if self.opening.is_some() || self.source_rx.is_some() {
                                         ui_twin_trace(ui, &self.blur, 6.0, ink_opt);
                                     }
                                 });
@@ -6455,6 +7742,14 @@ impl StreamdApp {
                             }
                         }
 
+                        if let Some(vid) = vault_ui::folder_id(&item.source) {
+                            // A locked folder shows no picture at all.
+                            let open = vault_store::is_open(vid);
+                            ui.painter().rect_filled(cr, CornerRadius::ZERO, Color32::from_rgb(20, 20, 23));
+                            draw_lock_icon(ui.painter(), cr.center() - Vec2::new(0.0, 8.0), (cr.width() * 0.09).clamp(10.0, 26.0), Color32::from_gray(190), open);
+                            ui.painter().text(cr.center() + Vec2::new(0.0, cr.width() * 0.09 + 18.0), Align2::CENTER_CENTER, if open { "Unlocked" } else { "Locked" }, FontId::proportional((cr.width() * 0.045).clamp(11.0, 15.0)), Color32::from_gray(140));
+                        }
+
                         // Press-and-hold (380ms) OR right-click opens sleek card context menu!
                         let card_resp = ui.interact(
                             cr,
@@ -6545,7 +7840,11 @@ impl StreamdApp {
                         {
                             if is_center {
                                 if item.kind == MediaKind::Folder {
-                                    enter_folder_idx = Some(idx - 1);
+                                    if in_folder.is_some() {
+                                        enter_sub_idx = Some(idx);
+                                    } else {
+                                        enter_folder_idx = Some(idx - 1);
+                                    }
                                 } else {
                                     open_item = Some((item.clone(), false, false));
                                 }
@@ -6569,7 +7868,7 @@ impl StreamdApp {
                                 false,
                             );
                             let mw = (cr.width() * 0.56).clamp(156.0, 210.0);
-                            let mh = 110.0;
+                            let mh = if item.kind == MediaKind::Folder { if vault_ui::folder_id(&item.source).is_some() { 140.0 } else { 228.0 } } else { 110.0 };
                             let mr = Rect::from_center_size(cr.center(), Vec2::new(mw, mh));
                             ui.scope_builder(egui::UiBuilder::new().max_rect(mr), |ui| {
                                 ui.set_opacity(ma);
@@ -6612,6 +7911,53 @@ impl StreamdApp {
                                     {
                                         self.card_menu_idx = None;
                                         open_item = Some((item.clone(), true, false));
+                                    }
+                                }
+                                if item.kind == MediaKind::Folder && in_folder.is_none() && !in_search {
+                                    if let Some(vid) = vault_ui::folder_id(&item.source) {
+                                        // The rest (add files, change or remove the password, export) lives
+                                        // inside the folder, in its own right-click menu.
+                                        if vault_store::is_open(vid)
+                                            && ui
+                                                .add_sized(
+                                                    Vec2::new(mw, 28.0),
+                                                    egui::Button::new(egui::RichText::new("Lock now").size(13.0).color(Color32::WHITE))
+                                                        .frame(false)
+                                                        .fill(Color32::TRANSPARENT),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                        {
+                                            self.card_menu_idx = None;
+                                            vault_req = Some((2, idx - 1));
+                                        }
+                                    } else {
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(mw, 28.0),
+                                            egui::Button::new(egui::RichText::new("Lock").size(13.0).color(Color32::WHITE))
+                                                .frame(false)
+                                                .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.card_menu_idx = None;
+                                        vault_req = Some((0, idx - 1));
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(mw, 28.0),
+                                            egui::Button::new(egui::RichText::new("Export as .streamd…").size(13.0).color(Color32::WHITE))
+                                                .frame(false)
+                                                .fill(Color32::TRANSPARENT),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.card_menu_idx = None;
+                                        vault_req = Some((6, idx - 1));
+                                    }
                                     }
                                 }
                                 if (in_folder.is_some() || in_search)
@@ -6660,11 +8006,12 @@ impl StreamdApp {
                                         reveal_path_val = Some(item.source.clone());
                                     }
                                 }
+                                let is_vault = in_folder.is_none() && vault_ui::folder_id(&item.source).is_some();
                                 if ui
                                     .add_sized(
                                         Vec2::new(mw, 28.0),
                                         egui::Button::new(
-                                            egui::RichText::new("Remove")
+                                            egui::RichText::new(if is_vault { "Delete…" } else { "Remove" })
                                                 .size(13.0)
                                                 .color(Color32::from_rgb(255, 110, 110)),
                                         )
@@ -6675,7 +8022,11 @@ impl StreamdApp {
                                     .clicked()
                                 {
                                     self.card_menu_idx = None;
-                                    start_remove_idx = Some(idx);
+                                    if is_vault {
+                                        vault_req = Some((4, idx - 1));
+                                    } else {
+                                        start_remove_idx = Some(idx);
+                                    }
                                 }
                             });
                         }
@@ -6709,10 +8060,43 @@ impl StreamdApp {
                     }
                 }
 
-                if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                if self.grid_mode {
+                    let acts = self.draw_grid(ui, rect, &items_slice, in_search, in_folder, true);
+                    if acts.open_rect.is_some() {
+                        self.grid_origin = acts.open_rect;
+                    }
+                    if acts.open.is_some() {
+                        open_item = acts.open;
+                    }
+                    if acts.enter.is_some() {
+                        if in_folder.is_some() {
+                            enter_sub_idx = acts.enter;
+                        } else {
+                            enter_folder_idx = acts.enter;
+                        }
+                    }
+                    pick_any_clicked |= acts.pick;
+                    if acts.add_home.is_some() {
+                        add_to_home_item = acts.add_home;
+                    }
+                    if acts.reveal.is_some() {
+                        reveal_path_val = acts.reveal;
+                    }
+                    if acts.remove.is_some() {
+                        remove_idx = acts.remove;
+                    }
+                    if acts.vault.is_some() {
+                        vault_req = acts.vault;
+                    }
+                }
+                if !self.grid_mode && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Enter)) {
                     if let Some(item) = item_for(cur_target) {
                         if item.kind == MediaKind::Folder {
-                            enter_folder_idx = Some(cur_target - 1);
+                            if in_folder.is_some() {
+                                enter_sub_idx = Some(cur_target);
+                            } else {
+                                enter_folder_idx = Some(cur_target - 1);
+                            }
                         } else {
                             open_item = Some((item.clone(), false, false));
                         }
@@ -6759,7 +8143,6 @@ impl StreamdApp {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                         let gear_resp = icon_btn(ui, Vec2::new(28.0, 28.0), draw_modern_gear)
                             .on_hover_text("Settings");
-                        settings_btn_rect = Some(gear_resp.rect);
                         if gear_resp.clicked() {
                             self.settings_open = !self.settings_open;
                             self.color_picker_target = None;
@@ -6788,6 +8171,7 @@ impl StreamdApp {
                                         }
                                     }
                                     self.active_folder = None;
+                                    self.active_sub = None;
                                     self.search_open = false;
                                     self.search_query.clear();
                                     self.carousel_target = 0;
@@ -6842,420 +8226,6 @@ impl StreamdApp {
 
                 // Left-Aligned Minimal Settings Panel (smoothly morphs height for HSV+Hex Color Picker,
                 // includes Reflection & Soft Edge toggles, crisp vector close buttons, click-outside closes!)
-                if self.settings_t > 0.02 {
-                    let sa = smoothstep(self.settings_t);
-                    let pk_a = smoothstep(self.picker_t);
-                    let sw = 272.0;
-                    let sh = 298.0 + 114.0 * pk_a;
-                    let sr = Rect::from_min_size(
-                        Pos2::new(rect.right() - 22.0 - sw, rect.bottom() - 56.0 - sh),
-                        Vec2::new(sw, sh),
-                    );
-                    if self.settings_open {
-                        settings_panel_rect = Some(sr);
-                    }
-                    paint_frosted(
-                        ui.painter(),
-                        &self.blur,
-                        sr,
-                        [0.05, 0.05, 0.06, 0.82],
-                        sa,
-                        false,
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(sr.shrink(16.0)), |ui| {
-                        ui.set_opacity(sa);
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        let row_w = sw - 32.0;
-
-                        // Single-row Background: label + Eyedropper + Folder (+ crisp X reset)
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Background")
-                                    .size(13.0)
-                                    .color(Color32::WHITE),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                if self.bg_surface.is_set() {
-                                    if icon_btn(ui, Vec2::new(22.0, 22.0), draw_close_x_small)
-                                        .on_hover_text("Reset")
-                                        .clicked()
-                                    {
-                                        self.bg_surface = SurfaceMedia::none();
-                                        if self.color_picker_target == Some(true) {
-                                            self.color_picker_target = None;
-                                        }
-                                    }
-                                }
-                                if icon_btn(ui, Vec2::new(24.0, 24.0), draw_folder_small)
-                                    .on_hover_text("Choose media")
-                                    .clicked()
-                                {
-                                    if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                        self.bg_surface.solid = None;
-                                        self.load_surface_async(p, true, ctx);
-                                    }
-                                }
-                                if icon_btn(ui, Vec2::new(24.0, 24.0), draw_palette_small)
-                                    .on_hover_text("Pick color")
-                                    .clicked()
-                                {
-                                    if self.color_picker_target == Some(true) {
-                                        self.color_picker_target = None;
-                                    } else {
-                                        let cur = self.bg_surface.solid.unwrap_or(BG);
-                                        let (h, s, v) = rgb_to_hsv(cur);
-                                        self.picker_h = h;
-                                        self.picker_s = s;
-                                        self.picker_v = v;
-                                        self.picker_hex = format!(
-                                            "#{:02X}{:02X}{:02X}",
-                                            cur.r(),
-                                            cur.g(),
-                                            cur.b()
-                                        );
-                                        self.color_picker_target = Some(true);
-                                    }
-                                }
-                            });
-                        });
-
-                        // Single-row Card Wallpaper: label + Eyedropper + Folder (+ crisp X reset)
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Card Wallpaper")
-                                    .size(13.0)
-                                    .color(Color32::WHITE),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                if self.card_surface.is_set() {
-                                    if icon_btn(ui, Vec2::new(22.0, 22.0), draw_close_x_small)
-                                        .on_hover_text("Reset")
-                                        .clicked()
-                                    {
-                                        self.card_surface = SurfaceMedia::none();
-                                        if self.color_picker_target == Some(false) {
-                                            self.color_picker_target = None;
-                                        }
-                                    }
-                                }
-                                if icon_btn(ui, Vec2::new(24.0, 24.0), draw_folder_small)
-                                    .on_hover_text("Choose media")
-                                    .clicked()
-                                {
-                                    if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                        self.card_surface.solid = None;
-                                        self.load_surface_async(p, false, ctx);
-                                    }
-                                }
-                                if icon_btn(ui, Vec2::new(24.0, 24.0), draw_palette_small)
-                                    .on_hover_text("Pick color")
-                                    .clicked()
-                                {
-                                    if self.color_picker_target == Some(false) {
-                                        self.color_picker_target = None;
-                                    } else {
-                                        let cur = self.card_surface.solid.unwrap_or(CARD_PAPER);
-                                        let (h, s, v) = rgb_to_hsv(cur);
-                                        self.picker_h = h;
-                                        self.picker_s = s;
-                                        self.picker_v = v;
-                                        self.picker_hex = format!(
-                                            "#{:02X}{:02X}{:02X}",
-                                            cur.r(),
-                                            cur.g(),
-                                            cur.b()
-                                        );
-                                        self.color_picker_target = Some(false);
-                                    }
-                                }
-                            });
-                        });
-
-                        // Smoothly morphing HSV Gradient + Hex Color Picker
-                        if pk_a > 0.02 {
-                            if let Some(is_bg) = self.color_picker_visual {
-                                let pk_h = 108.0 * pk_a;
-                                let (pk_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(row_w, pk_h), Sense::hover());
-                                ui.scope_builder(egui::UiBuilder::new().max_rect(pk_rect), |ui| {
-                                    ui.set_clip_rect(pk_rect);
-                                    ui.set_opacity(sa * pk_a);
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                    let mut changed = false;
-                                    // 1. Full-spectrum rainbow Hue bar
-                                    let hue_stops = [
-                                        Color32::from_rgb(255, 0, 0),
-                                        Color32::from_rgb(255, 255, 0),
-                                        Color32::from_rgb(0, 255, 0),
-                                        Color32::from_rgb(0, 255, 255),
-                                        Color32::from_rgb(0, 0, 255),
-                                        Color32::from_rgb(255, 0, 255),
-                                        Color32::from_rgb(255, 0, 0),
-                                    ];
-                                    if let Some(h) = color_gradient_bar(
-                                        ui,
-                                        row_w,
-                                        self.picker_h,
-                                        0.0,
-                                        1.0,
-                                        &hue_stops,
-                                    ) {
-                                        self.picker_h = h;
-                                        changed = true;
-                                    }
-                                    // 2. Saturation bar (gray -> pure hue)
-                                    let sat_lo =
-                                        hsv_to_rgb(self.picker_h, 0.0, self.picker_v.max(0.25));
-                                    let sat_hi =
-                                        hsv_to_rgb(self.picker_h, 1.0, self.picker_v.max(0.25));
-                                    if let Some(s) = color_gradient_bar(
-                                        ui,
-                                        row_w,
-                                        self.picker_s,
-                                        0.0,
-                                        1.0,
-                                        &[sat_lo, sat_hi],
-                                    ) {
-                                        self.picker_s = s;
-                                        changed = true;
-                                    }
-                                    // 3. Brightness / Value bar (black -> full color)
-                                    let val_hi = hsv_to_rgb(self.picker_h, self.picker_s, 1.0);
-                                    if let Some(v) = color_gradient_bar(
-                                        ui,
-                                        row_w,
-                                        self.picker_v,
-                                        0.02,
-                                        1.0,
-                                        &[Color32::BLACK, val_hi],
-                                    ) {
-                                        self.picker_v = v;
-                                        changed = true;
-                                    }
-                                    let mut col =
-                                        hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-                                    if changed {
-                                        self.picker_hex = format!(
-                                            "#{:02X}{:02X}{:02X}",
-                                            col.r(),
-                                            col.g(),
-                                            col.b()
-                                        );
-                                    }
-                                    // 4. Live swatch + editable #RRGGBB hex input
-                                    ui.add_space(2.0);
-                                    ui.horizontal(|ui| {
-                                        let (sw_r, _) = ui.allocate_exact_size(
-                                            Vec2::new(22.0, 22.0),
-                                            Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(sw_r, CornerRadius::ZERO, col);
-                                        let hex_w = row_w - 30.0;
-                                        let hex_r = Rect::from_min_size(
-                                            ui.cursor().min,
-                                            Vec2::new(hex_w, 22.0),
-                                        );
-                                        ui.painter().rect_filled(
-                                            hex_r,
-                                            CornerRadius::ZERO,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                                        );
-                                        let hex_resp = ui.add_sized(
-                                            Vec2::new(hex_w, 22.0),
-                                            egui::TextEdit::singleline(&mut self.picker_hex)
-                                                .hint_text("#RRGGBB")
-                                                .font(FontId::proportional(12.0))
-                                                .frame(false)
-                                                .margin(Margin::symmetric(8, 3)),
-                                        );
-                                        if hex_resp.changed() {
-                                            if let Some(parsed) = parse_hex_color(&self.picker_hex)
-                                            {
-                                                let (h, s, v) = rgb_to_hsv(parsed);
-                                                self.picker_h = h;
-                                                self.picker_s = s;
-                                                self.picker_v = v;
-                                                col = parsed;
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                    if changed && self.color_picker_target.is_some() {
-                                        if is_bg {
-                                            self.bg_surface.frames.clear();
-                                            self.bg_surface.solid = Some(col);
-                                        } else {
-                                            self.card_surface.frames.clear();
-                                            self.card_surface.solid = Some(col);
-                                        }
-                                    }
-                                });
-                            }
-                        }
-
-                        // Reflections toggle + Soft Edges toggle
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Reflections")
-                                    .size(13.0)
-                                    .color(Color32::WHITE),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(if self.show_reflections {
-                                                "On"
-                                            } else {
-                                                "Off"
-                                            })
-                                            .size(12.5)
-                                            .color(
-                                                if self.show_reflections {
-                                                    Color32::WHITE
-                                                } else {
-                                                    Color32::from_gray(130)
-                                                },
-                                            ),
-                                        )
-                                        .frame(false)
-                                        .fill(Color32::TRANSPARENT),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.show_reflections = !self.show_reflections;
-                                }
-                            });
-                        });
-
-                        ui.horizontal(|ui| {
-                            let lbl_col = if self.show_reflections {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_gray(110)
-                            };
-                            ui.label(
-                                egui::RichText::new("Soft Reflection Edges")
-                                    .size(13.0)
-                                    .color(lbl_col),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(if self.soft_reflection_edges {
-                                                "On"
-                                            } else {
-                                                "Off"
-                                            })
-                                            .size(12.5)
-                                            .color(
-                                                if self.show_reflections
-                                                    && self.soft_reflection_edges
-                                                {
-                                                    Color32::WHITE
-                                                } else {
-                                                    Color32::from_gray(130)
-                                                },
-                                            ),
-                                        )
-                                        .frame(false)
-                                        .fill(Color32::TRANSPARENT),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    self.soft_reflection_edges = !self.soft_reflection_edges;
-                                }
-                            });
-                        });
-
-                        ui.add_space(6.0);
-                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("AI Auto Dubbing")
-                                            .size(13.0)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .frame(false)
-                                    .fill(Color32::TRANSPARENT),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.settings_open = false;
-                                self.color_picker_target = None;
-                                self.ai.refresh_disk_state();
-                                self.ai.delete_all_armed = false;
-                                if !self.ai.is_downloading() {
-                                    self.dl_speed_hist.clear();
-                                }
-                                self.ai_modal_open = true;
-                                ctx.request_repaint();
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Dubbing setup")
-                                            .size(13.0)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .frame(false)
-                                    .fill(Color32::TRANSPARENT),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.settings_open = false;
-                                self.color_picker_target = None;
-                                self.ai.refresh_disk_state();
-                                self.hub.show();
-                                ctx.request_repaint();
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("GitHub")
-                                            .size(13.0)
-                                            .color(Color32::from_gray(205)),
-                                    )
-                                    .frame(false)
-                                    .fill(Color32::TRANSPARENT),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                ctx.open_url(egui::OpenUrl::new_tab(
-                                    "https://github.com/humairaambreen/streamd",
-                                ));
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Clear Library")
-                                            .size(13.0)
-                                            .color(Color32::from_rgb(255, 115, 115)),
-                                    )
-                                    .frame(false)
-                                    .fill(Color32::TRANSPARENT),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.settings_open = false;
-                                self.clear_confirm_since = Some(Instant::now());
-                                self.clear_confirm_clicks = 0;
-                                ctx.request_repaint();
-                            }
-                        });
-                    });
-                }
-
                 // Minimal fade-in / fade-out Home toast (e.g. "Added to Home Screen")
                 if let Some((msg, since)) = self.home_toast.clone() {
                     let el = since.elapsed().as_secs_f32();
@@ -7627,9 +8597,6 @@ impl StreamdApp {
                     });
                 }
 
-                // Settings → AI Models & Providers (per-stage local/cloud engines, installs, keys).
-                self.draw_ai_hub(ctx, ui, rect, dt);
-
                 // Minimal borderless background AI dubbing indicator on Home (bottom-left)
                 if self.ai.pipeline_rx.is_some()
                     && self.clear_confirm_t < 0.05
@@ -7812,17 +8779,6 @@ impl StreamdApp {
             }
         }
         // Click anywhere outside the open Settings panel (and outside gear icon) closes it!
-        if let Some(sr) = settings_panel_rect {
-            if ctx.input(|i| i.pointer.any_pressed()) {
-                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                    let in_btn = settings_btn_rect.map_or(false, |br| br.contains(pos));
-                    if !sr.contains(pos) && !in_btn {
-                        self.settings_open = false;
-                        self.color_picker_target = None;
-                    }
-                }
-            }
-        }
         if let Some(sri) = start_remove_idx {
             self.removing_card = Some((sri, Instant::now()));
             ctx.request_repaint();
@@ -7852,7 +8808,7 @@ impl StreamdApp {
             if let Some(fi) = in_folder {
                 let mut now_empty = false;
                 let mut new_len = 0;
-                if let Some(folder) = self.library.get_mut(fi) {
+                if let Some(folder) = self.folder_mut(fi) {
                     if ridx < folder.children.len() {
                         removed_src = Some(folder.children.remove(ridx).source);
                         now_empty = folder.children.is_empty();
@@ -7860,7 +8816,20 @@ impl StreamdApp {
                     }
                 }
                 if now_empty {
-                    self.active_folder = None;
+                    if let Some(s) = self.active_sub.take() {
+                        // The season is empty now; drop it and stay in the show.
+                        if let Some(f) = self.library.get_mut(fi) {
+                            if s < f.children.len() {
+                                f.children.remove(s);
+                            }
+                            f.last_idx = f.last_idx.min(f.children.len().saturating_sub(1));
+                            if f.children.is_empty() {
+                                self.active_folder = None;
+                            }
+                        }
+                    } else {
+                        self.active_folder = None;
+                    }
                 } else if new_len > 0 {
                     if self.folder_carousel_target >= new_len {
                         self.folder_carousel_target = new_len - 1;
@@ -7879,6 +8848,9 @@ impl StreamdApp {
                 }
             }
             if let Some(src) = removed_src {
+                if let Some((fid, iid)) = vault_ui::split_item(&src) {
+                    let _ = vault_store::remove_item(fid, iid);
+                }
                 delete_cached_thumbs(&src);
                 if self.session_source == src {
                     self.destroy_active_session();
@@ -7906,6 +8878,20 @@ impl StreamdApp {
                 self.carousel_target = nt;
             }
         }
+        if let Some((what, fi)) = vault_req {
+            if let Some(src) = self.library.get(fi).map(|f| f.source.clone()) {
+                match what {
+                    0 => self.vui.ask(vault_ui::Dlg::Lock(src)),
+                    1 => self.vault_add_files(fi, ctx),
+                    2 => self.lock_folder_now(fi),
+                    3 => self.vui.ask(vault_ui::Dlg::Change(src)),
+                    5 => self.vui.ask(vault_ui::Dlg::Remove(src)),
+                    6 => self.vui.ask(vault_ui::Dlg::Export(src)),
+                    _ => self.vui.ask(vault_ui::Dlg::Delete(src)),
+                }
+            }
+        }
+        let enter_folder_idx = enter_folder_idx.filter(|fi| !self.vault_enter(*fi));
         if let Some(fi) = enter_folder_idx {
             let saved_idx = self
                 .library
@@ -7919,6 +8905,31 @@ impl StreamdApp {
             self.card_menu_idx = None;
             self.card_menu_visual_idx = None;
             self.card_menu_t = 0.0;
+        }
+        if let (Some(fi), Some(s)) = (in_folder, enter_sub_idx) {
+            if let Some(f) = self.library.get_mut(fi) {
+                f.last_idx = s;
+            }
+            let saved_idx = self
+                .library
+                .get(fi)
+                .and_then(|f| f.children.get(s))
+                .map(|c| c.last_idx.min(c.children.len().saturating_sub(1)))
+                .unwrap_or(0);
+            self.active_sub = Some(s);
+            self.folder_carousel_target = saved_idx;
+            self.folder_carousel_pos = saved_idx as f32;
+            self.folder_entered_at = Instant::now();
+            self.card_menu_idx = None;
+            self.card_menu_visual_idx = None;
+            self.card_menu_t = 0.0;
+        }
+        if let Some((item, _, _)) = &open_item {
+            if item.source.starts_with(vault_ui::ITEM) {
+                let src = item.source.clone();
+                open_item = None;
+                self.open_vault_item(&src, ctx);
+            }
         }
         if let Some((item, start_over, start_slideshow)) = open_item {
             match item.kind {
@@ -7952,6 +8963,13 @@ impl StreamdApp {
 
         if let Some(mpv) = &self.mpv {
             self.snap = mpv.poll_state();
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.page_origin.is_some())
+            {
+                self.snap.media_title.clone_from(&self.title);
+            }
             if !self.snap.media_title.is_empty() && self.title != self.snap.media_title {
                 self.title = self.snap.media_title.clone();
                 if let Some(item) = self
@@ -7988,7 +9006,9 @@ impl StreamdApp {
                         self.spawn_audio_art(self.session_source.clone(), art_path, ctx);
                     }
                 }
-                if self.lyrics.is_empty() {
+                // A locked file's name is never sent to an outside lyrics service.
+                let from_vault = self.session.as_ref().is_some_and(|m| m.media_url.starts_with("sdvault://"));
+                if self.lyrics.is_empty() && !from_vault {
                     let clean_q = self
                         .title
                         .replace("(Full Song)", "")
@@ -8007,11 +9027,7 @@ impl StreamdApp {
             // Automatically capture the 960px main poster frame (at ~15% into video) for side-peek cards!
             if !self.is_audio_session && self.snap.duration > 5.0 {
                 if let Some(s) = self.session.clone() {
-                    let src = if s.is_local {
-                        s.media_url.clone()
-                    } else {
-                        self.url.trim().to_string()
-                    };
+                    let src = self.session_source.clone();
                     if self.poster_requested_for.as_deref() != Some(src.as_str()) {
                         self.poster_requested_for = Some(src.clone());
                         if !s.is_local && engine::extract_youtube_id(&src).is_some() {
@@ -8026,8 +9042,13 @@ impl StreamdApp {
                             if needs_poster {
                                 let poster_sec =
                                     ((self.snap.duration * 0.15).clamp(3.0, 120.0)).round() as u64;
-                                let lp = s.is_local.then(|| s.media_url.clone());
-                                self.spawn_card_thumb(src, s.id.clone(), lp, poster_sec, true, ctx);
+                                self.spawn_card_thumb(
+                                    src,
+                                    CardSource::Session(s),
+                                    poster_sec,
+                                    true,
+                                    ctx,
+                                );
                             }
                         }
                     }
@@ -8130,7 +9151,21 @@ impl StreamdApp {
             }
         }
 
-        while let Ok((bucket, ci)) = self.thumb_rx.try_recv() {
+        while let Ok(ThumbResult {
+            generation,
+            bucket,
+            image,
+        }) = self.thumb_rx.try_recv()
+        {
+            if generation != self.thumb_gen.load(Relaxed) {
+                continue;
+            }
+            let Some(ci) = image else {
+                let delay = Duration::from_secs(2);
+                self.thumb_retry = Some(Instant::now() + delay);
+                ctx.request_repaint_after(delay);
+                continue;
+            };
             let tex = ctx.load_texture(format!("thumb_{bucket}"), ci, TextureOptions::LINEAR);
             if self.thumb_cache.len() > 80 {
                 if let Some(&k) = self.thumb_cache.keys().next() {
@@ -8243,7 +9278,30 @@ impl StreamdApp {
         let studio_target = if self.studio_tab.is_some() { 1.0 } else { 0.0 };
         self.studio_t += (studio_target - self.studio_t) * (dt * 13.0).min(1.0);
 
-        let tab_target = self.opt_tab.idx();
+        let mut tabs = vec![
+            (OptTab::Audio, "Audio"),
+            (
+                OptTab::Subs,
+                if self.is_audio_session {
+                    "Lyrics"
+                } else {
+                    "Subtitles"
+                },
+            ),
+        ];
+        if !self.is_audio_session {
+            tabs.push((OptTab::Video, "Video"));
+            if !self.snap.chapters.is_empty() {
+                tabs.push((OptTab::Chapters, "Chapters"));
+            }
+        }
+        if !tabs.iter().any(|(tab, _)| *tab == self.opt_tab) {
+            self.opt_tab = OptTab::Audio;
+        }
+        let tab_target = tabs
+            .iter()
+            .position(|(tab, _)| *tab == self.opt_tab)
+            .unwrap_or(0) as f32;
         self.tab_slide_x += (tab_target - self.tab_slide_x) * (dt * 16.0).min(1.0);
 
         if (self.chrome_t - chrome_target).abs() > 0.003
@@ -8277,6 +9335,8 @@ impl StreamdApp {
                 let cx = full_rect.center().x;
                 let cy = full_rect.center().y - 34.0;
                 let card_box = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(card_w, card_h));
+                // In grid mode the video grows out of (and shrinks back into) its own tile.
+                let card_box = if self.grid_mode { self.grid_origin.unwrap_or(card_box) } else { card_box };
 
                 // Keep the REAL Cover Flow stage rendered behind the morphing video with a smooth veil!
                 if exp < 0.99 {
@@ -8863,13 +9923,18 @@ impl StreamdApp {
                     let a_dim = (115.0 * pe) as u8;
 
                     let res = res_label(self.snap.width, self.snap.height);
-                    let kicker = match (&self.year, res.is_empty()) {
+                    let mut kicker = match (&self.year, res.is_empty()) {
                         (Some(y), false) => format!("{y} · {res}"),
                         (Some(y), true) => y.clone(),
                         (None, false) => res,
                         (None, true) => String::new(),
                     };
+                    let pause_title = self.title.as_str();
                     if !kicker.is_empty() {
+                        let limit = ((full_rect.width() - 2.0 * lx).max(120.0) / 8.0) as usize;
+                        if kicker.chars().count() > limit {
+                            kicker = format!("{}…", kicker.chars().take(limit).collect::<String>());
+                        }
                         p.text(
                             Pos2::new(lx, cy - 22.0),
                             Align2::LEFT_CENTER,
@@ -8879,10 +9944,10 @@ impl StreamdApp {
                         );
                     }
                     // Constrain pause title width cleanly so long/UUID filenames never cut across the video
-                    let display_title: String = if self.title.chars().count() > 28 {
-                        format!("{}…", self.title.chars().take(27).collect::<String>())
+                    let display_title: String = if pause_title.chars().count() > 28 {
+                        format!("{}…", pause_title.chars().take(27).collect::<String>())
                     } else {
-                        self.title.clone()
+                        pause_title.to_owned()
                     };
                     let title_size = if display_title.len() > 20 { 30.0 } else { 40.0 };
                     p.text(
@@ -8971,7 +10036,7 @@ impl StreamdApp {
                                 self.begin_close_morph(ctx);
                                 return;
                             }
-                            ui.label(egui::RichText::new(&self.title).size(14.5));
+                            ui.add(egui::Label::new(egui::RichText::new(&self.title).size(14.5)).truncate()).on_hover_text(&self.title);
                         });
                     });
 
@@ -9110,7 +10175,7 @@ impl StreamdApp {
                                     self.hover_x_smooth +=
                                         (target_x - self.hover_x_smooth) * (dt * 24.0).min(1.0);
                                 }
-                                let bucket = ((hover_sec / 5.0).round() as u64) * 5;
+                                let bucket = ((hover_sec / 5.0).floor() as u64) * 5;
                                 self.request_thumb(bucket, ctx);
 
                                 if self.hover_t > 0.02 {
@@ -9369,7 +10434,7 @@ impl StreamdApp {
                 // 5. Tier 1: Compact Quick Options Sheet (Audio · Subtitles · Video + "More Options →")
                 let oe = expo_out(self.opts_t);
                 if oe > 0.01 {
-                    let ow = 316.0;
+                    let ow = if tabs.len() > 4 { 380.0 } else { 316.0 };
                     // The Audio tab carries the dubbing controls; give it room so the primary
                     // action is never scrolled out of sight.
                     let oh = if self.opt_tab == OptTab::Audio && !self.is_audio_session {
@@ -9390,32 +10455,11 @@ impl StreamdApp {
                         false,
                     );
 
-                    if self.is_audio_session && self.opt_tab == OptTab::Video {
-                        self.opt_tab = OptTab::Audio;
-                    }
-                    if self.snap.chapters.is_empty() && self.opt_tab == OptTab::Chapters {
-                        self.opt_tab = OptTab::Video;
-                    }
+
                     ui.scope_builder(egui::UiBuilder::new().max_rect(orect), |ui| {
                         ui.set_opacity(oe);
                         let tab_h = 38.0;
-                        let has_chapters = !self.snap.chapters.is_empty();
-                        let tabs: Vec<(OptTab, &str)> = if self.is_audio_session {
-                            vec![(OptTab::Audio, "Audio"), (OptTab::Subs, "Lyrics")]
-                        } else if has_chapters {
-                            vec![
-                                (OptTab::Audio, "Audio"),
-                                (OptTab::Subs, "Subtitles"),
-                                (OptTab::Video, "Video"),
-                                (OptTab::Chapters, "Chapters"),
-                            ]
-                        } else {
-                            vec![
-                                (OptTab::Audio, "Audio"),
-                                (OptTab::Subs, "Subtitles"),
-                                (OptTab::Video, "Video"),
-                            ]
-                        };
+
                         let tab_w = ow / tabs.len() as f32;
                         let foot_h = 38.0;
 
@@ -9447,12 +10491,8 @@ impl StreamdApp {
                         let row_w = page_w - 4.0;
                         let mpv = self.mpv.clone();
 
-                        for (p_idx, page_tab) in [
-                            (0.0_f32, OptTab::Audio),
-                            (1.0_f32, OptTab::Subs),
-                            (2.0_f32, OptTab::Video),
-                            (3.0_f32, OptTab::Chapters),
-                        ] {
+                        for (index, &(page_tab, _)) in tabs.iter().enumerate() {
+                            let p_idx = index as f32;
                             let dx = (p_idx - self.tab_slide_x) * (page_w + 16.0);
                             if dx.abs() > page_w + 14.0 {
                                 continue;
@@ -9639,7 +10679,8 @@ impl StreamdApp {
                                                         )
                                                         .clicked()
                                                     {
-                                                        if let Some(s) = &self.session {
+                                                        let dub_ok = self.vault_share_ok(vault_ui::Share::Dub);
+if let Some(s) = self.session.as_ref().filter(|_| dub_ok) {
                                                             // Stop any previous background dub cleanly (completed chunks stay cached on disk!)
                                                             self.ai.stop_pipeline();
                                                             // Detect original language from active audio track metadata (updated by Whisper if available)
@@ -10090,7 +11131,8 @@ impl StreamdApp {
                                                             .clicked()
                                                             && self.ai.pipeline_rx.is_none()
                                                         {
-                                                            if let Some(s) = &self.session {
+                                                            let dub_ok = self.vault_share_ok(vault_ui::Share::Dub);
+if let Some(s) = self.session.as_ref().filter(|_| dub_ok) {
                                                                 let cancel = Arc::new(
                                                                     std::sync::atomic::AtomicBool::new(
                                                                         false,
@@ -10312,49 +11354,6 @@ impl StreamdApp {
                                                     }
                                                 });
 
-                                                // Direct offline save for any streaming / YouTube link!
-                                                if let Some(sess) = self.session.clone() {
-                                                    if !sess.is_local {
-                                                        ui.add_space(8.0);
-                                                        let save_lbl = match self.offline_save_pct {
-                                                            Some(p) => format!(
-                                                                "Saving offline… {:.0}%",
-                                                                p * 100.0
-                                                            ),
-                                                            None => "Save Offline".into(),
-                                                        };
-                                                        if ui
-                                                            .add_sized(
-                                                                Vec2::new(row_w, 28.0),
-                                                                egui::Button::new(
-                                                                    egui::RichText::new(save_lbl)
-                                                                        .size(12.5)
-                                                                        .color(Color32::WHITE),
-                                                                )
-                                                                .frame(false)
-                                                                .fill(
-                                                                    Color32::from_rgba_unmultiplied(
-                                                                        255, 255, 255, 16,
-                                                                    ),
-                                                                ),
-                                                            )
-                                                            .on_hover_cursor(
-                                                                egui::CursorIcon::PointingHand,
-                                                            )
-                                                            .clicked()
-                                                            && self.offline_save_rx.is_none()
-                                                        {
-                                                            let title_hint = self.title.clone();
-                                                            let url_src =
-                                                                self.session_source.clone();
-                                                            self.start_save_offline(
-                                                                Some(sess.id),
-                                                                url_src,
-                                                                &title_hint,
-                                                            );
-                                                        }
-                                                    }
-                                                }
                                             }
                                             OptTab::Chapters => {
                                                 for (ci, ch) in
@@ -10415,14 +11414,21 @@ impl StreamdApp {
                             Vec2::new(ow - 28.0, 30.0),
                         );
                         ui.scope_builder(egui::UiBuilder::new().max_rect(foot_rect), |ui| {
-                            if more_options_row(ui, ow - 28.0, "More options") {
-                                self.studio_tab = Some(if self.opt_tab == OptTab::Chapters {
-                                    OptTab::Video
-                                } else {
-                                    self.opt_tab
-                                });
-                                self.opts_open = false;
-                            }
+                            ui.horizontal(|ui| {
+                                let remote = self.session.as_ref().is_some_and(|m| !m.is_local) && !self.snap.is_live;
+                                let width = if remote { 142.0 } else { ow - 28.0 };
+                                if remote {
+                                    self.offline_action(ui);
+                                }
+                                if more_options_row(ui, width, "More options") {
+                                    self.studio_tab = Some(if self.opt_tab == OptTab::Chapters {
+                                        OptTab::Video
+                                    } else {
+                                        self.opt_tab
+                                    });
+                                    self.opts_open = false;
+                                }
+                            });
                         });
                     });
                 }
@@ -11396,7 +12402,8 @@ impl StreamdApp {
                                 {
                                     let (l_code, l_name) =
                                         ai::TARGET_LANGUAGES[self.ai.target_lang_idx];
-                                    if let Some(s) = &self.session {
+                                    let dub_ok = self.vault_share_ok(vault_ui::Share::Dub);
+if let Some(s) = self.session.as_ref().filter(|_| dub_ok) {
                                         let cancel = Arc::new(
                                             std::sync::atomic::AtomicBool::new(false),
                                         );
@@ -11524,6 +12531,26 @@ impl StreamdApp {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
         }
 
+        if self.opening.is_some() {
+            let label = "Loading video…";
+            egui::Area::new(egui::Id::new("switch_status"))
+                .anchor(Align2::CENTER_TOP, [0.0, 52.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(Color32::from_black_alpha(210))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(egui::RichText::new(label).color(Color32::WHITE));
+                                if ui.small_button("Cancel").clicked() {
+                                    self.opening = None;
+                                    self.url.clone_from(&self.session_source);
+                                }
+                            });
+                        });
+                });
+        }
         if !self.snap.paused {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -11532,6 +12559,10 @@ impl StreamdApp {
 
 impl eframe::App for StreamdApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.locked {
+            self.draw_unlock(ctx);
+            return;
+        }
         if self.mini_apply_frames > 0 {
             self.mini_apply_frames -= 1;
             set_macos_mini_over_fullscreen(self.mini_player);
@@ -11882,7 +12913,7 @@ impl eframe::App for StreamdApp {
                         || item.kind == MediaKind::Video
                         || item.kind == MediaKind::Audio)
             });
-            if should_persist && (!is_poster || !thumb_cache_path(&src_key, true).exists()) {
+            if should_persist && (!is_poster || !secure::exists(&thumb_cache_path(&src_key, true))) {
                 save_cached_thumb_async(src_key.clone(), is_poster, &ci);
             }
             let tex = ctx.load_texture(
@@ -11950,18 +12981,17 @@ impl eframe::App for StreamdApp {
             }
         }
 
-        if let Some(rx) = &self.open_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.opening = false;
-                self.open_rx = None;
-                match res {
-                    Ok(meta) => self.activate_session(meta, true),
-                    Err(e) => self.err_msg = e.to_string(),
-                }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-        }
+        self.poll_cast(ctx);
+        self.poll_cast_out(ctx);
+        self.cast_overlay(ctx);
+        self.party_tick(ctx);
+        self.party_overlay(ctx);
+        self.settings_screen(ctx);
+        self.vault_dialogs(ctx);
+        self.torrent_window(ctx);
+        self.vault_housekeeping();
+        self.party_dialogs(ctx);
+        self.poll_open(ctx);
 
         if let Some(rx) = &self.offline_save_rx {
             let mut finished = false;
@@ -11985,11 +13015,17 @@ impl eframe::App for StreamdApp {
             if finished {
                 self.offline_save_rx = None;
                 self.offline_save_pct = None;
+                let dest = self.offline_dest.take();
                 if let Some(m) = done_msg {
+                    if let Some(dest) = dest {
+                        self.register_download(dest);
+                    }
+                    offline::Job::forget();
                     self.flash(m.clone());
                     self.home_toast = Some((m, Instant::now()));
                 }
                 if let Some(e) = err_out {
+                    offline::Job::forget();
                     self.flash(e.clone());
                     self.err_msg = e;
                 }
@@ -12010,10 +13046,14 @@ impl eframe::App for StreamdApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Persist folder history, exact file indices, and playback timestamps (while wiping .part temp cache!)
+        if self.locked {
+            return;
+        }
+        self.remember_playback();
         if let Some(fi) = self.active_folder {
-            if let Some(f) = self.library.get_mut(fi) {
-                f.last_idx = self.folder_carousel_target;
+            let fct = self.folder_carousel_target;
+            if let Some(f) = self.folder_mut(fi) {
+                f.last_idx = fct;
             }
         }
         self.save_library();
@@ -12021,6 +13061,11 @@ impl eframe::App for StreamdApp {
             mpv.destroy();
         }
         self.engine.close_all();
+        self.vault_purge_dubs(true);
+        vault_store::lock_all();
+        vault_store::drop_streams();
+        torrent::wipe_cache();
+        secure::on_exit();
     }
 }
 
@@ -12037,7 +13082,7 @@ mod source_library_tests {
             "children": [{
                 "name": "Movies · Film", "source": "https://media.example.org/film.mp4",
                 "kind": "Video", "is_local": false, "position": 42.0, "duration": 120.0,
-                "catalog_origin": true
+                "catalog_origin": true, "alternatives": ["https://media.example.org/film.webm"]
             }]
         });
         let saved: SavedItem = serde_json::from_value(raw).unwrap();
@@ -12048,6 +13093,10 @@ mod source_library_tests {
             serde_json::from_str(&serde_json::to_string(&item.to_saved()).unwrap()).unwrap(),
         );
         assert!(restored.children[0].catalog_origin);
+        assert_eq!(
+            restored.children[0].alternatives,
+            ["https://media.example.org/film.webm"]
+        );
         assert_eq!(restored.children[0].position, 42.0);
         assert_eq!(restored.children[0].name, "Movies · Film");
     }
@@ -12075,7 +13124,10 @@ mod source_library_tests {
 }
 
 fn main() -> anyhow::Result<()> {
+    harden::init();
+    secure::init();
     let initial_arg = std::env::args().nth(1);
+
     let engine = Engine::start()?;
     let mut vp = egui::ViewportBuilder::default()
         .with_title("streamd")
@@ -12106,15 +13158,41 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod search_tests {
+    #[test]
+    #[ignore]
+    fn live_logo_tiles_download() {
+        for u in [
+            "https://upload.wikimedia.org/wikipedia/commons/3/3d/2022_Disney_Channel_logo.svg",
+            "https://i.imgur.com/UxrAiAe.png",
+        ] {
+            let ci = super::fetch_logo_tile(u).unwrap_or_else(|| panic!("no tile for {u}"));
+            assert_eq!(ci.size, [480, 270]);
+        }
+        assert!(super::fetch_logo_tile("https://example.org/x.svg").is_none());
+        assert!(super::fetch_logo_tile("http://127.0.0.1/x.png").is_none());
+    }
+
     use super::fuzzy_score;
 
     #[test]
     fn fuzzy_search_handles_typos_prefixes_and_abbreviations() {
         assert!(fuzzy_score("Cartoon Network HD.m3u8", "cartoon network").is_some());
-        assert!(fuzzy_score("Cartoon Network", "cartoon netwrk").is_some(), "one typo");
-        assert!(fuzzy_score("Cartoon Network", "cartoom").is_some(), "typo in one word");
-        assert!(fuzzy_score("Cartoon Network", "netw").is_some(), "prefix of a word");
-        assert!(fuzzy_score("Cartoon Network", "cnet").is_some(), "abbreviation");
+        assert!(
+            fuzzy_score("Cartoon Network", "cartoon netwrk").is_some(),
+            "one typo"
+        );
+        assert!(
+            fuzzy_score("Cartoon Network", "cartoom").is_some(),
+            "typo in one word"
+        );
+        assert!(
+            fuzzy_score("Cartoon Network", "netw").is_some(),
+            "prefix of a word"
+        );
+        assert!(
+            fuzzy_score("Cartoon Network", "cnet").is_some(),
+            "abbreviation"
+        );
         assert!(fuzzy_score("Aadinath TV", "cartoon network").is_none());
         assert!(fuzzy_score("Aadinath TV", "zzz").is_none());
         let exact = fuzzy_score("Cartoon Network", "cartoon").unwrap();

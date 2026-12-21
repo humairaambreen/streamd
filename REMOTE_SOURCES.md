@@ -1,9 +1,25 @@
 # Remote sources: a URL becomes a library folder
 
-## Using the first version
+## Videos from a web page
+
+Paste a public HTTPS page URL on Home and click **Play** or press Enter. Playback starts with the first or remembered video. Use Previous and Next to cycle through that page, or go back to select a video from the folder. Refresh rescans the page. URLs are saved locally without encryption.
+
+Streamd reads static HTML (UTF-8, up to 2 MiB). Each `<video>` is one queue item. Up to four distinct public HTTPS encodings from `src`, `data-src` and nested `<source>` tags are tried in order if opening fails. The library stores alternatives alongside the primary URL. This retries failed probes, not later decoder errors. For direct media links use Play.
+
+Without usable video tags, Streamd looks for JSON-LD VideoObject content URLs, media metadata, download links and literal stream addresses. If none are found, it can fetch one level of player embeds (up to three in parallel, six seconds each, using the catalog network policy). These requests contact third-party hosts without your cookies, referrer or custom headers. This static lookup does not execute scripts. If discovery fails, Play and Save try `yt-dlp`. Known providers such as YouTube go directly to mpv's extractor. The initial URL and external tools are not sandboxed; use trusted links. A single discovered video opens directly without creating a folder. For multiple videos, use the existing folder carousel and Previous/Next controls. When yt-dlp identifies a single combined HTTPS file, Streamd tries the chunk engine first; playlists and split tracks stay with mpv. Home → More options → Save Offline uses the first resolved video. For another page video, select it first and save from the player. HLS/DASH downloads need `yt-dlp` and may need `ffmpeg`.
+
+## Browser-free page discovery
+
+Streamd does not launch a browser or use a browser profile. Its Rust parser reads `<video data-setup>`, embedded `application/json` player configurations, and thumbnail tracks. For a single video discovered this way, media and preview requests can include the public page origin as `Origin` and `Referer`, without the page path, query or cookies.
+
+The native parser does not execute page scripts. Play and Save Offline can use `yt-dlp` for supported sites. If neither method finds media, use a direct video, HLS or DASH link.
+
+Previous and Next navigate playlists, folders and queued media without guessing URLs. Cancel or press Esc to keep the current video while a new source resolves. Timeline previews use discovered thumbnail WebVTT tracks or FFmpeg when available. Structured JSON playlists remain supported without a browser.
+
+## Importing catalogs
 
 1. On Home, paste the URL of a **public HTTPS M3U channel catalog or Streamd JSON v1 catalog** into the existing URL field.
-2. Click **Add source** below the field, rather than the ordinary Play button.
+2. Click **Play**. Automatic catalog detection uses the `.m3u` and `.json` URL path extensions.
 3. The catalog appears as a library folder. Browse its entries or use the existing Search control. Group names are included in item labels and are searchable too.
 4. Select an entry to play it with the native player. Back returns to the library/folder.
 5. Inside the source folder, click **Refresh** to fetch an updated catalog. Matching media URLs retain their playback progress and remembered selection.
@@ -61,7 +77,7 @@ https://media.example.org/film.mp4
 
 UTF-8 M3U catalogs support entry titles, `group-title`, `#EXTGRP`, relative URLs and duplicate removal. Provider header/options directives are not executed. Logos and EPG URLs are not fetched.
 
-**An HLS playlist is not a channel catalog.** An HLS master lists renditions; an HLS media playlist lists segments. Documents with HLS `#EXT-X-…` tags are rejected by Add source so their segments are not imported as channels. Use the ordinary URL Play action for an individual HLS/DASH stream. A catalog entry may point to an individual HLS stream.
+**An HLS playlist is not a channel catalog.** An HLS master lists renditions; an HLS media playlist lists segments. Documents with HLS `#EXT-X-…` tags are rejected by the catalog importer so their segments are not imported as channels. Use the ordinary URL Play action for an individual HLS/DASH stream. A catalog entry may point to an individual HLS stream.
 
 ## What the linked Vidy site provides
 
@@ -109,7 +125,6 @@ Before advertising built-in tracker/ad blocking:
 4. Provide clear blocked-request diagnostics, per-source exceptions and a visible explanation of what an exception permits. Never globally disable private-network protections to make one source work.
 5. Keep content/parser sandboxing and patch management separate. Lists are not an antivirus guarantee.
 
-A browser-only compatibility mode, if added later, should be a separately isolated, opt-in feature: no native filesystem/credential bridge, restricted permissions/downloads/popups/navigation, isolated per-source storage, enforced request filtering, and exact origin/source validation for any messages. The snippets on an embed provider's website are not themselves a security specification.
 
 ## Next compatible source types
 

@@ -216,6 +216,8 @@ fn read_settings() -> AiSettings {
             }
         }
         Err(crate::vault::VaultError::Missing) => {}
+        // Before the passphrase is entered the seeds are locked, so this is expected; the settings are read again after unlock.
+        Err(_) if crate::vault::is_locked(&dir) => {}
         Err(e) => eprintln!("[ai] sealed settings unreadable: {e}"),
     }
     // Older plaintext file: read it once, then seal it and delete the plaintext.
@@ -235,6 +237,9 @@ fn write_settings(new: &AiSettings) {
     match crate::vault::seal_to_file(&dir, &sealed_path(), &json) {
         Ok(()) => {
             let _ = std::fs::remove_file(settings_path());
+        }
+        Err(_) if crate::vault::is_locked(&dir) => {
+            // Still locked: leave the sealed file alone rather than writing keys in the clear.
         }
         Err(e) => {
             // Sealing failed: keep the user's settings, owner-only, and say so.
@@ -270,6 +275,14 @@ fn store() -> &'static RwLock<AiSettings> {
     S.get_or_init(|| {
         RwLock::new(read_settings())
     })
+}
+
+/// Reads the settings again from disk (after the passphrase has been entered).
+pub fn reload() {
+    let fresh = read_settings();
+    if let Ok(mut g) = store().write() {
+        *g = fresh;
+    }
 }
 
 pub fn get() -> AiSettings {

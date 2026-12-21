@@ -4,8 +4,9 @@
 
 use crate::ai::{self, ModelEntry, ModelStage, AI_MODELS};
 use crate::ai_settings::{self, AiSettings, CloudCfg, CloudKind, DeliveryMode, Engine};
-use crate::{paint_frosted, smoothstep, StreamdApp};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Vec2};
+use crate::settings_screen::{caption, hairline, link_row, place, row, section, toggle_row, value};
+use crate::StreamdApp;
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, Sense, Vec2};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -56,8 +57,8 @@ pub enum Slot {
 impl Slot {
     fn label(self) -> &'static str {
         match self {
-            Slot::Chip => "On this Mac",
-            Slot::Dish => "Cloud",
+            Slot::Chip => "This computer",
+            Slot::Dish => "Online",
             Slot::Auto => "Auto",
         }
     }
@@ -74,10 +75,11 @@ pub struct PartState {
 type TestSlot = Arc<Mutex<Option<Result<(), String>>>>;
 
 pub struct HubState {
-    pub open: bool,
-    pub t: f32,
+    /// The step that is expanded on the AI Features page.
     pub sel: Option<Part>,
-    pub sel_t: f32,
+    /// Settings have been read for this visit to the page.
+    pub loaded: bool,
+    pub advanced: bool,
     pub cfg: AiSettings,
     tests: HashMap<&'static str, TestSlot>,
     results: HashMap<&'static str, Result<(), String>>,
@@ -87,10 +89,9 @@ pub struct HubState {
 impl Default for HubState {
     fn default() -> Self {
         Self {
-            open: false,
-            t: 0.0,
             sel: None,
-            sel_t: 0.0,
+            loaded: false,
+            advanced: false,
             cfg: ai_settings::get(),
             tests: HashMap::new(),
             results: HashMap::new(),
@@ -100,14 +101,11 @@ impl Default for HubState {
 }
 
 impl HubState {
-    pub fn show(&mut self) {
+    /// Re-read the saved settings when the page opens.
+    pub fn refresh(&mut self) {
         self.cfg = ai_settings::get();
         self.results.clear();
-        self.open = true;
-        if self.sel.is_none() {
-            self.sel = Some(Part::Separate);
-        }
-        self.sel_t = 1.0;
+        self.loaded = true;
     }
 }
 
@@ -153,7 +151,7 @@ const AUDIO_PRESETS: &[Preset] = &[
 
 const DIM: Color32 = Color32::from_gray(150);
 
-fn hardware() -> &'static ai::HardwareProfile {
+pub(crate) fn hardware() -> &'static ai::HardwareProfile {
     static H: std::sync::OnceLock<ai::HardwareProfile> = std::sync::OnceLock::new();
     H.get_or_init(ai::probe_hardware)
 }
@@ -189,33 +187,64 @@ fn text_btn(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A selectable option shown as plain text: bright when chosen, dim otherwise.
+fn choice(ui: &mut egui::Ui, on: bool, name: &str, tip: &str) -> bool {
+    let w = ui.available_width();
+    let h = if tip.is_empty() { 34.0 } else { 56.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let col = if on {
+        Color32::WHITE
+    } else if resp.hovered() {
+        Color32::from_gray(225)
+    } else {
+        Color32::from_gray(140)
+    };
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().text(Pos2::new(rect.left(), rect.top() + 17.0), Align2::LEFT_CENTER, name, FontId::proportional(14.0), col);
+    if !tip.is_empty() {
+        ui.painter().text(Pos2::new(rect.left(), rect.top() + 39.0), Align2::LEFT_CENTER, tip, FontId::proportional(12.5), Color32::from_rgba_unmultiplied(255, 255, 255, 115));
+    }
+    hairline(ui, rect);
+    resp.clicked()
+}
+
 fn engine_picker(ui: &mut egui::Ui, engine: &mut Engine, allow_cloud: bool) {
-    ui.horizontal(|ui| {
-        for (e, label) in [
-            (Engine::Auto, "Auto"),
-            (Engine::Local, "On-device"),
-            (Engine::Cloud, "Cloud API"),
-        ] {
-            if e == Engine::Cloud && !allow_cloud {
-                continue;
-            }
-            let on = *engine == e;
-            let c = if on { Color32::WHITE } else { DIM };
-            let txt = if on {
-                egui::RichText::new(label).size(12.5).color(c).underline()
-            } else {
-                egui::RichText::new(label).size(12.5).color(c)
-            };
-            if ui
-                .add(egui::Button::new(txt).frame(false).fill(Color32::TRANSPARENT))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                *engine = e;
-            }
-            ui.add_space(8.0);
+    if choice(ui, *engine != Engine::Cloud, "On this computer", "Private and works offline. Uses the best installed model, or the one you pick.") {
+        if *engine == Engine::Cloud {
+            *engine = Engine::Auto;
         }
-    });
+    }
+    if allow_cloud && choice(ui, *engine == Engine::Cloud, "Online service", "Uses an online provider with your own key.") {
+        *engine = Engine::Cloud;
+    }
+}
+
+/// The installed-model list for "On this computer". Picking one pins it; "Choose automatically"
+/// goes back to the best installed model.
+fn local_models(
+    ui: &mut egui::Ui,
+    mgr: &ai::AiManager,
+    models: &[&'static ModelEntry],
+    engine: &mut Engine,
+    local: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    if *engine == Engine::Local {
+        model_rows(ui, mgr, models, Some(local), actions);
+        if text_btn(ui, "Choose automatically", Color32::WHITE).clicked() {
+            *engine = Engine::Auto;
+        }
+    } else {
+        let mut picked = String::new();
+        model_rows(ui, mgr, models, Some(&mut picked), actions);
+        if !picked.is_empty() {
+            *local = picked;
+            *engine = Engine::Local;
+        }
+        ui.label(egui::RichText::new("Using the best installed model. Click one to choose it yourself.").size(11.5).color(DIM));
+    }
 }
 
 fn model_rows(
@@ -230,94 +259,68 @@ fn model_rows(
         let installed = mgr.installed_cache.contains(m.id);
         let dl = mgr.active_downloads.get(m.id).map(|h| h.latest.clone());
         let queued = mgr.queued_downloads.iter().any(|q| q == m.id);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            if let Some(sel) = sel.as_deref_mut() {
-                let chosen = sel == m.id;
-                let mark = if chosen { "●" } else { "○" };
-                let col = if installed {
-                    if chosen { Color32::WHITE } else { Color32::from_gray(185) }
-                } else {
-                    Color32::from_gray(80)
-                };
-                if ui
-                    .add_enabled(
-                        installed,
-                        egui::Button::new(egui::RichText::new(mark).size(13.0).color(col))
-                            .frame(false)
-                            .fill(Color32::TRANSPARENT),
-                    )
-                    .on_hover_text(if installed {
-                        "Use this model"
-                    } else {
-                        "Install it first"
-                    })
-                    .clicked()
-                {
-                    *sel = m.id.to_string();
+        let chosen = sel.as_deref().is_some_and(|s| s == m.id);
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 58.0), Sense::click());
+        let can_pick = sel.is_some() && installed;
+        if resp.hovered() && can_pick {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let name_col = if chosen {
+            Color32::WHITE
+        } else if installed && resp.hovered() {
+            Color32::from_gray(225)
+        } else if installed {
+            Color32::from_gray(175)
+        } else {
+            Color32::from_gray(130)
+        };
+        let mut x = rect.left();
+        let name_w = ui.painter().layout_no_wrap(m.name.to_owned(), FontId::proportional(14.0), name_col).size().x;
+        ui.painter().text(Pos2::new(x, rect.top() + 20.0), Align2::LEFT_CENTER, m.name, FontId::proportional(14.0), name_col);
+        x += name_w + 10.0;
+        if chosen {
+            ui.painter().text(Pos2::new(x, rect.top() + 20.0), Align2::LEFT_CENTER, "In use", FontId::proportional(12.0), Color32::from_rgb(112, 214, 124));
+        } else if recommended().contains(&m.id) {
+            ui.painter().text(Pos2::new(x, rect.top() + 20.0), Align2::LEFT_CENTER, "Recommended", FontId::proportional(12.0), Color32::from_rgb(120, 180, 140));
+        }
+        let size = if m.size_mb >= 1000 { format!("{:.1} GB", m.size_mb as f32 / 1024.0) } else { format!("{} MB", m.size_mb) };
+        let notes: String = m.notes.chars().take(78).collect();
+        ui.painter().text(Pos2::new(rect.left(), rect.top() + 42.0), Align2::LEFT_CENTER, format!("{size} · {notes}"), FontId::proportional(12.0), Color32::from_rgba_unmultiplied(255, 255, 255, 105));
+        let right = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + 38.0));
+        let mut clicked_button = false;
+        place(ui, right, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            if let Some(p) = dl {
+                if text_btn(ui, "Cancel", Color32::from_rgb(255, 130, 130)).clicked() {
+                    actions.push(Action::Cancel(m.id));
+                    clicked_button = true;
                 }
+                let pct = if p.total > 0 { (p.downloaded as f64 / p.total as f64 * 100.0).min(100.0) } else { 0.0 };
+                let txt = if p.stage_msg == "Extracting…" { "Installing…".to_string() } else { format!("{pct:.0}%") };
+                ui.label(egui::RichText::new(txt).size(13.0).color(Color32::from_gray(210)));
+            } else if queued {
+                if text_btn(ui, "Cancel", Color32::from_rgb(255, 130, 130)).clicked() {
+                    actions.push(Action::Cancel(m.id));
+                    clicked_button = true;
+                }
+                ui.label(egui::RichText::new("Waiting").size(13.0).color(DIM));
+            } else if installed {
+                if text_btn(ui, "Remove", Color32::from_rgb(255, 120, 120)).clicked() {
+                    actions.push(Action::Remove(m.id));
+                    clicked_button = true;
+                }
+            } else if text_btn(ui, "Install", Color32::WHITE).clicked() {
+                actions.push(Action::Install(m.id));
+                clicked_button = true;
             }
-            ui.vertical(|ui| {
-                ui.set_max_width((ui.available_width() - 150.0).max(120.0));
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        egui::RichText::new(m.name)
-                            .size(12.5)
-                            .color(Color32::from_gray(225)),
-                    );
-                    if recommended().contains(&m.id) {
-                        ui.label(
-                            egui::RichText::new("Recommended")
-                                .size(10.5)
-                                .color(Color32::from_rgb(150, 190, 160)),
-                        )
-                        .on_hover_text("Best fit for this computer's memory and graphics");
-                    }
-                });
-                let size = if m.size_mb >= 1000 {
-                    format!("{:.1} GB", m.size_mb as f32 / 1024.0)
-                } else {
-                    format!("{} MB", m.size_mb)
-                };
-                ui.label(
-                    egui::RichText::new(format!("{size} · {}", m.notes))
-                        .size(11.0)
-                        .color(Color32::from_gray(125)),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(p) = dl {
-                    if text_btn(ui, "Cancel", Color32::from_rgb(255, 130, 130)).clicked() {
-                        actions.push(Action::Cancel(m.id));
-                    }
-                    let pct = if p.total > 0 {
-                        (p.downloaded as f64 / p.total as f64 * 100.0).min(100.0)
-                    } else {
-                        0.0
-                    };
-                    let txt = if p.stage_msg == "Extracting…" {
-                        "Installing…".to_string()
-                    } else {
-                        format!("{pct:.0}%")
-                    };
-                    ui.label(egui::RichText::new(txt).size(12.0).color(Color32::from_gray(200)));
-                } else if queued {
-                    if text_btn(ui, "Cancel", Color32::from_rgb(255, 130, 130)).clicked() {
-                        actions.push(Action::Cancel(m.id));
-                    }
-                    ui.label(egui::RichText::new("Queued").size(12.0).color(DIM));
-                } else if installed {
-                    if text_btn(ui, "Remove", Color32::from_rgb(255, 120, 120)).clicked() {
-                        actions.push(Action::Remove(m.id));
-                    }
-                    ui.label(egui::RichText::new("Installed").size(12.0).color(DIM));
-                } else if text_btn(ui, "Install", Color32::WHITE).clicked() {
-                    actions.push(Action::Install(m.id));
-                }
-            });
         });
+        hairline(ui, rect);
+        if resp.clicked() && !clicked_button && can_pick {
+            if let Some(sel) = sel.as_deref_mut() {
+                *sel = m.id.to_string();
+            }
+        }
     }
 }
 
@@ -332,86 +335,84 @@ fn cloud_editor(
     running: bool,
     want_test: &mut Option<&'static str>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Preset").size(11.5).color(DIM));
-        for p in presets {
-            if text_btn(ui, p.name, Color32::from_gray(210)).clicked() {
+    ui.add_space(4.0);
+    row(ui, "Provider", Color32::from_gray(210), |ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        for p in presets.iter().rev() {
+            if text_btn(ui, p.name, Color32::WHITE).clicked() {
                 cfg.kind = p.kind;
                 cfg.base_url = p.base.into();
                 cfg.model = p.model.into();
             }
         }
     });
-    let w = ui.available_width();
+    if allow_kind_switch {
+        let mut flip = false;
+        row(ui, "API type", Color32::from_gray(210), |ui| {
+            flip = text_btn(ui, cfg.kind.label(), Color32::WHITE).clicked();
+        });
+        if flip {
+            cfg.kind = match cfg.kind {
+                CloudKind::OpenAiCompat => CloudKind::Anthropic,
+                CloudKind::Anthropic => CloudKind::OpenAiCompat,
+            };
+            if cfg.base_url.is_empty()
+                || cfg.base_url == CloudKind::OpenAiCompat.default_base_url()
+                || cfg.base_url == CloudKind::Anthropic.default_base_url()
+            {
+                cfg.base_url = cfg.kind.default_base_url().into();
+            }
+        }
+    }
+    // A label on the left and a borderless text field on the right, on one line.
     let field = |ui: &mut egui::Ui, label: &str, val: &mut String, secret: bool, hint: &str| {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [74.0, 20.0],
-                egui::Label::new(egui::RichText::new(label).size(11.5).color(DIM)),
-            );
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
+        ui.painter().text(Pos2::new(rect.left(), rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), Color32::from_gray(210));
+        let edit = Rect::from_min_max(Pos2::new(rect.left() + 120.0, rect.top() + 4.0), Pos2::new(rect.right(), rect.bottom() - 4.0));
+        place(ui, edit, Layout::left_to_right(Align::Center), |ui| {
             ui.add(
                 egui::TextEdit::singleline(val)
                     .password(secret)
                     .hint_text(hint)
-                    .font(FontId::proportional(12.5))
-                    .desired_width(w - 84.0),
+                    .font(FontId::proportional(13.0))
+                    .frame(false)
+                    .desired_width(edit.width()),
             );
         });
+        hairline(ui, rect);
     };
-    if allow_kind_switch {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [74.0, 20.0],
-                egui::Label::new(egui::RichText::new("API type").size(11.5).color(DIM)),
-            );
-            if text_btn(ui, cfg.kind.label(), Color32::from_gray(225)).clicked() {
-                cfg.kind = match cfg.kind {
-                    CloudKind::OpenAiCompat => CloudKind::Anthropic,
-                    CloudKind::Anthropic => CloudKind::OpenAiCompat,
-                };
-                if cfg.base_url.is_empty()
-                    || cfg.base_url == CloudKind::OpenAiCompat.default_base_url()
-                    || cfg.base_url == CloudKind::Anthropic.default_base_url()
-                {
-                    cfg.base_url = cfg.kind.default_base_url().into();
-                }
-            }
-        });
-    }
-    field(ui, "Base URL", &mut cfg.base_url, false, "https://…/v1");
+    field(ui, "Address", &mut cfg.base_url, false, "https://…/v1");
     field(ui, "Model", &mut cfg.model, false, "model name");
     if let Some(v) = voice {
         field(ui, "Voice", v, false, "alloy");
     }
-    field(ui, "API key", &mut cfg.api_key, true, "sealed on this computer");
+    field(ui, "API key", &mut cfg.api_key, true, "stored encrypted on this computer");
     if let Some((url, note)) = key_help(&cfg.base_url) {
-        ui.label(egui::RichText::new(format!("Get a key at {url}. {note}")).size(11.0).color(DIM));
+        caption(ui, &format!("Get a key at {url}. {note}"));
     }
-    ui.horizontal(|ui| {
-        ui.add_space(78.0);
+    let mut test = false;
+    row(ui, "Connection", Color32::from_gray(210), |ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
         if running {
-            ui.label(egui::RichText::new("Testing…").size(12.0).color(DIM));
-        } else if text_btn(ui, "Test connection", Color32::WHITE).clicked() {
-            *want_test = Some(key);
+            ui.label(egui::RichText::new("Testing…").size(12.5).color(DIM));
+        } else {
+            test = text_btn(ui, "Test", Color32::WHITE).clicked();
         }
         match test_state {
             Some(Ok(())) => {
-                ui.label(
-                    egui::RichText::new("Works")
-                        .size(12.0)
-                        .color(Color32::from_rgb(130, 220, 150)),
-                );
+                ui.label(egui::RichText::new("Works").size(12.5).color(Color32::from_rgb(130, 220, 150)));
             }
             Some(Err(e)) => {
-                ui.label(
-                    egui::RichText::new(e)
-                        .size(12.0)
-                        .color(Color32::from_rgb(255, 130, 130)),
-                );
+                let short: String = e.chars().take(46).collect();
+                ui.label(egui::RichText::new(short).size(12.5).color(Color32::from_rgb(255, 130, 130)));
             }
             None => {}
         }
     });
+    if test {
+        *want_test = Some(key);
+    }
 }
 
 
@@ -552,30 +553,16 @@ fn blurb(part: Part) -> &'static str {
     }
 }
 
-impl StreamdApp {
-    pub(crate) fn draw_ai_hub(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, rect: Rect, dt: f32) {
-        // Animate in/out and the drawer.
-        let target = if self.hub.open { 1.0 } else { 0.0 };
-        if target > self.hub.t {
-            self.hub.t = (self.hub.t + dt / 0.45).min(1.0);
-        } else if target < self.hub.t {
-            self.hub.t = (self.hub.t - dt / 0.35).max(0.0);
-        }
-        let sel_target = if self.hub.sel.is_some() && self.hub.open { 1.0 } else { 0.0 };
-        if sel_target > self.hub.sel_t {
-            self.hub.sel_t = (self.hub.sel_t + dt / 0.35).min(1.0);
-        } else if sel_target < self.hub.sel_t {
-            self.hub.sel_t = (self.hub.sel_t - dt / 0.28).max(0.0);
-        }
-        if (self.hub.t - target).abs() > 0.002 || (self.hub.sel_t - sel_target).abs() > 0.002 {
-            ctx.request_repaint();
-        }
-        if self.hub.t < 0.005 {
-            return;
-        }
-        let a = smoothstep(self.hub.t);
-        let d = smoothstep(self.hub.sel_t);
 
+impl StreamdApp {
+    /// Settings → AI Features.
+    pub(crate) fn ai_page(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if !self.hub.loaded {
+            // The installed-model list can be stale until something asks the disk, which made
+            // models you already have look like they still needed downloading.
+            self.ai.refresh_disk_state();
+            self.hub.refresh();
+        }
         // Collect finished credential tests.
         let done: Vec<&'static str> = self
             .hub
@@ -591,161 +578,113 @@ impl StreamdApp {
                 }
             }
         }
-        if !self.hub.tests.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        if !self.hub.tests.is_empty() || self.ai.is_downloading() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
 
-        paint_frosted(ui.painter(), &self.blur, rect, [0.035, 0.035, 0.045, 0.90], a, false);
-        if self.hub.open {
-            let _ = ui.interact(rect, egui::Id::new("ai_hub_shield"), Sense::click_and_drag());
-        }
-
-        let drawer_w = 440.0_f32.min(rect.width() * 0.55);
-        let drawer = Rect::from_min_max(
-            Pos2::new(rect.right() - drawer_w * d, rect.top()),
-            Pos2::new(rect.right() + drawer_w * (1.0 - d), rect.bottom()),
-        );
         let states = part_states(&self.ai, &self.hub.cfg);
+        let mut cfg = self.hub.cfg.clone();
+        let mut actions: Vec<Action> = Vec::new();
+        let mut want_test: Option<&'static str> = None;
+        let mut clear_bank = false;
 
-        // ---- Header ----
-        let left = rect.left() + 32.0;
-        let list_w = (rect.width() - drawer_w - 64.0).clamp(240.0, 420.0);
-        ui.painter().text(
-            Pos2::new(left, rect.top() + 40.0),
-            Align2::LEFT_CENTER,
-            "Dubbing setup",
-            FontId::new(26.0, egui::FontFamily::Name("thin".into())),
-            Color32::from_rgba_unmultiplied(245, 244, 237, (255.0 * a) as u8),
-        );
-        ui.painter().text(
-            Pos2::new(left, rect.top() + 68.0),
-            Align2::LEFT_CENTER,
-            "Choose what runs each step of a dub",
-            FontId::proportional(12.5),
-            Color32::from_rgba_unmultiplied(150, 150, 146, (255.0 * a) as u8),
-        );
+        // ---- Simple view: one status line, one button ----
+        let hw = hardware();
+        let tier = hw.recommended;
+        let installed = self.ai.tier_pack_installed(tier);
+        let (frac, _speed, extracting) = self.ai.tier_pack_progress(tier);
+        let busy = self.ai.is_downloading();
+        let needed = [Part::Separate, Part::Listen, Part::Translate, Part::Voice, Part::Core];
+        // Dubbing is ready when every step it needs has a working model, whether that is the
+        // standard set, models installed one by one, or an online service.
+        let ready_all = installed || needed.iter().all(|p| states.iter().any(|s| s.part == *p && s.ready));
+        let pack_mb = self.ai.tier_pack_size_mb(tier);
+        let pack_size = if pack_mb >= 1000 { format!("{:.1} GB", pack_mb as f32 / 1024.0) } else { format!("{pack_mb} MB") };
+        ui.add_space(10.0);
+        let (headline, sub) = if busy && extracting {
+            ("Almost done…".to_string(), "Setting things up. This only happens once.".to_string())
+        } else if busy {
+            (format!("Downloading… {:.0}%", frac * 100.0), "You can keep using streamd while this finishes.".to_string())
+        } else if ready_all {
+            ("AI dubbing is ready".to_string(), "Everything it needs is already set up. Open a video and choose a language.".to_string())
+        } else {
+            ("AI dubbing needs a one-time download".to_string(), format!("It downloads {pack_size} of models. You only do this once."))
+        };
+        ui.label(egui::RichText::new(headline).size(18.0).color(Color32::WHITE));
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(sub).size(13.0).color(Color32::from_rgba_unmultiplied(255, 255, 255, 150)));
+        ui.add_space(10.0);
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            if link_row(ui, &format!("Downloading… {:.0}%", frac * 100.0), Color32::WHITE, "Tap to stop", crate::draw_close_x_small) {
+                self.ai.cancel_all_downloads();
+                self.dl_speed_hist.clear();
+            }
+        } else if !ready_all {
+            if link_row(ui, "Download AI dubbing models", Color32::WHITE, &pack_size, crate::draw_chevron_right) {
+                self.ai.selected_tier = tier;
+                self.ai.download_tier_pack(tier);
+            }
+        } else {
+            row(ui, "AI dubbing models", Color32::from_gray(190), |ui| value(ui, "Installed"));
+        }
 
-        // ---- Step list: one row per step ----
-        let row_h = 56.0;
-        let list_top = rect.top() + 104.0;
-        let mut clicked: Option<Part> = None;
-        for (i, part) in Part::LIST.iter().enumerate() {
-            let Some(s) = states.iter().find(|s| s.part == *part) else { continue };
-            let r = Rect::from_min_size(
-                Pos2::new(left - 12.0, list_top + i as f32 * (row_h + 4.0)),
-                Vec2::new(list_w + 12.0, row_h),
-            );
-            let resp = ui.interact(r, egui::Id::new(("hub_row", i)), Sense::click());
-            let selected = self.hub.sel == Some(*part);
-            let name_a = if selected { 255.0 } else if resp.hovered() { 190.0 } else { 95.0 };
-            let missing = !s.ready;
-            ui.painter().text(
-                Pos2::new(r.left() + 12.0, r.center().y - 9.0),
-                Align2::LEFT_CENTER,
-                part.name(),
-                FontId::proportional(14.0),
-                Color32::from_rgba_unmultiplied(244, 244, 238, (name_a * a) as u8),
-            );
-            let caption = if missing {
-                "Not installed".to_string()
+        ui.add_space(16.0);
+        if link_row(
+            ui,
+            if self.hub.advanced { "Hide advanced options" } else { "Advanced options" },
+            Color32::from_gray(190),
+            "Choose models yourself",
+            if self.hub.advanced { crate::draw_chevron_down } else { crate::draw_chevron_right },
+        ) {
+            self.hub.advanced = !self.hub.advanced;
+        }
+        let mut toggle_part: Option<Part> = None;
+        if self.hub.advanced {
+        // ---- Steps ----
+        section(ui, "Steps");
+        for part in Part::LIST {
+            let Some(s) = states.iter().find(|s| s.part == part) else { continue };
+            let open = self.hub.sel == Some(part);
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 62.0), Sense::click());
+            let hot = resp.hovered();
+            if hot {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let name_col = if open || hot { Color32::WHITE } else { Color32::from_gray(215) };
+            ui.painter().text(Pos2::new(rect.left(), rect.top() + 21.0), Align2::LEFT_CENTER, part.name(), FontId::proportional(14.5), name_col);
+            let missing = !s.ready && needed.contains(&part);
+            let cap = if missing {
+                "Not installed yet".to_string()
             } else if s.caption.is_empty() {
-                blurb_short(*part).to_string()
+                blurb_short(part).to_string()
             } else {
                 s.caption.clone()
             };
             ui.painter().text(
-                Pos2::new(r.left() + 12.0, r.center().y + 10.0),
+                Pos2::new(rect.left(), rect.top() + 44.0),
                 Align2::LEFT_CENTER,
-                caption,
-                FontId::proportional(12.0),
-                if missing { Color32::from_rgba_unmultiplied(190, 110, 104, (255.0 * a) as u8) } else { Color32::from_rgba_unmultiplied(120, 120, 116, (255.0 * a) as u8) },
+                cap,
+                FontId::proportional(12.5),
+                if missing { Color32::from_rgb(235, 130, 120) } else { Color32::from_rgba_unmultiplied(255, 255, 255, 120) },
             );
-            if *part != Part::Core && *part != Part::Bank {
-                ui.painter().text(
-                    Pos2::new(r.right() - 14.0, r.center().y),
-                    Align2::RIGHT_CENTER,
-                    s.slot.label(),
-                    FontId::proportional(11.5),
-                    Color32::from_rgba_unmultiplied(120, 120, 116, (255.0 * a) as u8),
-                );
+            let right_txt = if missing { "Needs setup" } else if part == Part::Core || part == Part::Bank { "" } else { s.slot.label() };
+            ui.painter().text(Pos2::new(rect.right() - 26.0, rect.top() + 21.0), Align2::RIGHT_CENTER, right_txt, FontId::proportional(12.5), Color32::from_rgba_unmultiplied(255, 255, 255, 120));
+            (if open { crate::draw_chevron_down } else { crate::draw_chevron_right })(
+                ui.painter(),
+                Rect::from_center_size(Pos2::new(rect.right() - 10.0, rect.top() + 21.0), Vec2::splat(20.0)),
+                if open { Color32::WHITE } else { Color32::from_rgba_unmultiplied(255, 255, 255, 150) },
+            );
+            hairline(ui, rect);
+            if resp.clicked() {
+                toggle_part = Some(part);
             }
-            if resp.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() && self.hub.open && self.hub.t > 0.85 {
-                clicked = Some(*part);
-            }
-        }
-        if let Some(pt) = clicked {
-            self.hub.sel = Some(pt);
-        }
-        let ready_n = states.iter().filter(|s| s.ready).count();
-        ui.painter().text(
-            Pos2::new(left, rect.bottom() - 72.0),
-            Align2::LEFT_CENTER,
-            format!("{ready_n} of {} ready", states.len()),
-            FontId::proportional(12.0),
-            Color32::from_rgba_unmultiplied(150, 150, 146, (255.0 * a) as u8),
-        );
-
-        // ---- Drawer ----
-        let mut cfg = self.hub.cfg.clone();
-        let mut actions: Vec<Action> = Vec::new();
-        let mut want_test: Option<&'static str> = None;
-        let mut close_all = false;
-        let mut clear_bank = false;
-
-        let rec_r = Rect::from_min_size(Pos2::new(left + 72.0, rect.bottom() - 52.0), Vec2::new(200.0, 24.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rec_r), |ui| {
-            ui.set_opacity(a);
-            if text_btn(ui, "Use recommended models", Color32::from_gray(190))
-                .on_hover_text(format!(
-                    "{} · {} GB memory · picks the best models this computer can run",
-                    hardware().gpu_name,
-                    hardware().vram_gb.round()
-                ))
-                .clicked()
-            {
-                for id in recommended() {
-                    let Some(m) = AI_MODELS.iter().find(|m| m.id == *id) else { continue };
-                    match m.stage {
-                        ModelStage::Asr => cfg.asr_local = m.id.to_string(),
-                        ModelStage::Translate => cfg.translate_local = m.id.to_string(),
-                        ModelStage::Separation => cfg.separator_local = m.id.to_string(),
-                        _ => {}
-                    }
-                    if !self.ai.installed_cache.contains(m.id) {
-                        actions.push(Action::Install(m.id));
-                    }
-                }
-            }
-        });
-
-        let done_r = Rect::from_min_size(Pos2::new(left, rect.bottom() - 52.0), Vec2::new(56.0, 24.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(done_r), |ui| {
-            ui.set_opacity(a);
-            if text_btn(ui, "Done", Color32::WHITE).clicked() {
-                close_all = true;
-            }
-        });
-
-        if d > 0.01 {
-            if let Some(part) = self.hub.sel {
-                let inner = Rect::from_min_max(
-                    Pos2::new(drawer.left() + 24.0, drawer.top() + 28.0),
-                    Pos2::new(drawer.right() - 24.0, drawer.bottom() - 20.0),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.set_opacity(d * a);
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(part.name()).size(18.0).color(Color32::from_rgb(244, 244, 238)));
-                    });
-                    ui.label(egui::RichText::new(blurb(part)).size(12.0).color(DIM));
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.set_width(inner.width() - 10.0);
-                        let mgr = &self.ai;
+            if open {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(blurb(part)).size(12.5).color(Color32::from_rgba_unmultiplied(255, 255, 255, 140)));
+                ui.add_space(8.0);
+                let mgr = &self.ai;
                         match part {
                             Part::Separate => {
                                 let sep = models_for(ModelStage::Separation);
@@ -761,8 +700,7 @@ impl StreamdApp {
                                     cloud_editor(ui, &mut cfg.asr_cloud, ASR_PRESETS, false, "asr", None, r, self.hub.tests.contains_key("asr"), &mut want_test);
                                     ui.label(egui::RichText::new("Audio is sent to the provider you choose.").size(11.0).color(DIM));
                                 } else {
-                                    let sel = &mut cfg.asr_local;
-                                    model_rows(ui, mgr, &models_for(ModelStage::Asr), if cfg.asr_engine == Engine::Local { Some(sel) } else { None }, &mut actions);
+                                    local_models(ui, mgr, &models_for(ModelStage::Asr), &mut cfg.asr_engine, &mut cfg.asr_local, &mut actions);
                                 }
                             }
                             Part::Translate => {
@@ -773,8 +711,7 @@ impl StreamdApp {
                                     cloud_editor(ui, &mut cfg.translate_cloud, TRANSLATE_PRESETS, true, "translate", None, r, self.hub.tests.contains_key("translate"), &mut want_test);
                                     ui.label(egui::RichText::new("Only the transcript text is sent, never audio or video.").size(11.0).color(DIM));
                                 } else {
-                                    let sel = &mut cfg.translate_local;
-                                    model_rows(ui, mgr, &models_for(ModelStage::Translate), if cfg.translate_engine == Engine::Local { Some(sel) } else { None }, &mut actions);
+                                    local_models(ui, mgr, &models_for(ModelStage::Translate), &mut cfg.translate_engine, &mut cfg.translate_local, &mut actions);
                                 }
                             }
                             Part::Voice => {
@@ -791,8 +728,7 @@ impl StreamdApp {
                                         .iter()
                                         .filter_map(|id| ai::model_entry(id))
                                         .collect();
-                                    let sel = &mut cfg.tts_local;
-                                    model_rows(ui, mgr, &voices, if cfg.tts_engine == Engine::Local { Some(sel) } else { None }, &mut actions);
+                                    local_models(ui, mgr, &voices, &mut cfg.tts_engine, &mut cfg.tts_local, &mut actions);
                                     if cfg.tts_engine == Engine::Local && cfg.tts_local == "vc-openvoice-v2-q8" {
                                         cfg.tts_local = "tts-kokoro-82m".into();
                                     }
@@ -801,18 +737,16 @@ impl StreamdApp {
                             }
                             Part::Delivery => {
                                 let mut mode = cfg.delivery_mode;
-                                for (m, name, tip) in [
-                                    (DeliveryMode::Off, "Off", "Plain text in, plain voice out."),
-                                    (DeliveryMode::Match, "Match", "Measures pitch, loudness and pace of each line on this Mac and steers the voice with them."),
-                                    (DeliveryMode::Model, "Audio model", "An audio-understanding model listens to every line and describes how it was said. Sends each speaker's clip to it."),
-                                ] {
-                                    ui.horizontal(|ui| {
-                                        ui.radio_value(&mut mode, m, egui::RichText::new(name).size(13.0));
-                                    });
-                                    ui.label(egui::RichText::new(tip).size(11.0).color(DIM));
-                                    ui.add_space(4.0);
-                                }
-                                cfg.delivery_mode = mode;
+                    for (m, name, tip) in [
+                        (DeliveryMode::Off, "Off", "Plain text in, plain voice out."),
+                        (DeliveryMode::Match, "Match", "Measures pitch, loudness and pace of each line on this computer and steers the voice with them."),
+                        (DeliveryMode::Model, "Audio model", "An online audio model listens to every line and describes how it was said. Sends each speaker's clip to it."),
+                    ] {
+                        if choice(ui, mode == m, name, tip) {
+                            mode = m;
+                        }
+                    }
+                    cfg.delivery_mode = mode;
                                 if mode == DeliveryMode::Model {
                                     let r = self.hub.results.get("audio");
                                     cloud_editor(ui, &mut cfg.audio_llm, AUDIO_PRESETS, false, "audio", None, r, self.hub.tests.contains_key("audio"), &mut want_test);
@@ -820,9 +754,8 @@ impl StreamdApp {
                                 }
                             }
                             Part::Bank => {
-                                let mut reuse = cfg.reuse_voice_prints;
-                                if ui.checkbox(&mut reuse, egui::RichText::new("Remember cloned voices").size(12.5).color(Color32::from_gray(215))).changed() {
-                                    cfg.reuse_voice_prints = reuse;
+                                if toggle_row(ui, "Remember cloned voices", cfg.reuse_voice_prints, true) {
+                                    cfg.reuse_voice_prints = !cfg.reuse_voice_prints;
                                 }
                                 let n = voice_bank_count();
                                 ui.label(egui::RichText::new(format!("{n} stored. Reused when you dub the same video again, including into another language.")).size(11.5).color(DIM));
@@ -846,20 +779,15 @@ impl StreamdApp {
                                 model_rows(ui, mgr, &core, None, &mut actions);
                             }
                         }
-                        ui.add_space(16.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Models on disk: {}. {}. Keys, voices and your library are stored sealed.",
-                                ai::fmt_bytes_short(mgr.models_bytes),
-                                crate::ai_settings::protection_label()
-                            ))
-                            .size(10.5)
-                            .color(Color32::from_gray(100)),
-                        );
-                    });
-                });
+                ui.add_space(14.0);
             }
         }
+        }
+        if let Some(p) = toggle_part {
+            self.hub.sel = if self.hub.sel == Some(p) { None } else { Some(p) };
+        }
+        ui.add_space(14.0);
+        caption(ui, &format!("Models on disk: {}. {}.", ai::fmt_bytes_short(self.ai.models_bytes), crate::ai_settings::protection_label()));
 
         if clear_bank {
             let _ = std::fs::remove_dir_all(ai::voice_bank_root());
@@ -910,13 +838,6 @@ impl StreamdApp {
         if cfg != self.hub.cfg {
             ai_settings::set(cfg.clone());
             self.hub.cfg = cfg;
-        }
-        if self.hub.open {
-            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input();
-            if close_all || esc {
-                self.hub.open = false;
-                self.hub.sel = None;
-            }
         }
     }
 }

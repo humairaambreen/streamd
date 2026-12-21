@@ -15,6 +15,7 @@ use std::{
 };
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ENCODINGS: usize = 4;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_HOSTS: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -28,8 +29,57 @@ pub struct Catalog {
     /// Normalized original URL, retained across redirects for refresh identity.
     pub source_url: String,
     /// Playlist entries dropped because they were not public HTTPS media URLs
-    /// (M3U only; JSON catalogs stay strict because their author controls them).
+    /// (M3U and web pages only; JSON catalogs stay strict).
     pub skipped: usize,
+    /// Transient data for one playable page, never persisted as catalog credentials.
+    pub player: Option<PlayerInfo>,
+}
+
+#[derive(Debug)]
+pub struct PlayerInfo {
+    pub origin: String,
+    pub thumbnail: Option<Url>,
+}
+
+impl PlayerInfo {
+    fn new(page: &Url) -> Self {
+        Self {
+            origin: page.origin().ascii_serialization(),
+            thumbnail: None,
+        }
+    }
+
+    fn track(&mut self, kind: &str, src: &str, base: &Url) {
+        if self.thumbnail.is_some() {
+            return;
+        }
+        let Ok(url) = checked_url(src.trim(), Some(base)) else {
+            return;
+        };
+        let path = url.path().to_ascii_lowercase();
+        if kind.eq_ignore_ascii_case("thumbnails")
+            || (kind.eq_ignore_ascii_case("metadata")
+                && path.ends_with(".vtt")
+                && ["thumb", "sprite", "preview", "storyboard"]
+                    .iter()
+                    .any(|k| path.contains(k)))
+        {
+            self.thumbnail = Some(url);
+        }
+    }
+
+    fn read_tracks(&mut self, data: &serde_json::Value, base: &Url) {
+        if let Some(tracks) = data["tracks"].as_array() {
+            for track in tracks.iter().take(64) {
+                if let (Some(kind), Some(src)) = (
+                    track["kind"].as_str(),
+                    track["file"].as_str().or_else(|| track["src"].as_str()),
+                ) {
+                    self.track(kind, src, base);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -37,6 +87,9 @@ pub struct CatalogEntry {
     pub name: String,
     pub url: String,
     pub group: Option<String>,
+    pub alternatives: Vec<String>,
+    /// Channel logo (`tvg-logo`), used as the thumbnail. Public HTTPS only.
+    pub logo: Option<String>,
 }
 
 // Conservative global-unicast allow policy. Special-purpose and transition
@@ -189,6 +242,8 @@ struct JsonEntry {
     url: String,
     #[serde(default, deserialize_with = "optional_group")]
     group: Option<String>,
+    #[serde(skip)]
+    logo: Option<String>,
 }
 
 fn optional_group<'de, D: serde::Deserializer<'de>>(
@@ -200,7 +255,7 @@ fn optional_group<'de, D: serde::Deserializer<'de>>(
 
 // Find EXTINF's separator outside quoted attribute values (commas in names
 // after the separator are ordinary text). Unbalanced quotes are rejected.
-fn extinf(value: &str) -> Result<(String, Option<String>)> {
+fn extinf(value: &str) -> Result<(String, Option<String>, Option<String>)> {
     let mut quoted = false;
     let separator = value
         .char_indices()
@@ -217,6 +272,7 @@ fn extinf(value: &str) -> Result<(String, Option<String>)> {
         .unwrap_or("")
         .trim();
     let mut group = None;
+    let mut logo = None;
     while !attrs.is_empty() {
         let (key, rest) = attrs
             .split_once('=')
@@ -236,12 +292,15 @@ fn extinf(value: &str) -> Result<(String, Option<String>)> {
         if key == "group-title" {
             group = Some(label(value)?);
         }
+        if key == "tvg-logo" && value.len() <= 2048 && value.starts_with("https://") && !value.chars().any(char::is_control) {
+            logo = Some(value.to_owned());
+        }
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             bail!("Invalid EXTINF attribute");
         }
         attrs = rest.trim_start();
     }
-    Ok((label(&value[separator + 1..])?, group))
+    Ok((label(&value[separator + 1..])?, group, logo))
 }
 
 fn m3u(text: &str) -> Result<Vec<JsonEntry>> {
@@ -273,13 +332,14 @@ fn m3u(text: &str) -> Result<Vec<JsonEntry>> {
             if entries.len() == MAX_ENTRIES {
                 bail!("Catalog exceeds 10000 entries");
             }
-            let (name, own_group) = pending
+            let (name, own_group, logo) = pending
                 .take()
-                .unwrap_or_else(|| (format!("Stream {index}"), None));
+                .unwrap_or_else(|| (format!("Stream {index}"), None, None));
             entries.push(JsonEntry {
                 name,
                 url: line.to_owned(),
                 group: own_group.or_else(|| group.clone()),
+                logo,
             });
         }
     }
@@ -289,17 +349,422 @@ fn m3u(text: &str) -> Result<Vec<JsonEntry>> {
     Ok(entries)
 }
 
-/// Parse without network access. Domains receive syntax checks only; IP literals
-/// receive public-address checks. Use fetch_catalog for DNS-validated imports.
-/// Relative entries resolve against base_url (the final response URL on import).
+fn media_path(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [
+        ".m3u8", ".mpd", ".mp4", ".webm", ".mov", ".mkv", ".m4v", ".ogv", ".avi",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
+}
+
+fn collect_video_objects(value: &serde_json::Value, push: &mut impl FnMut(&str, Option<&str>)) {
+    use serde_json::Value;
+    match value {
+        Value::Object(obj) => {
+            if obj.get("@type").and_then(Value::as_str) == Some("VideoObject") {
+                if let Some(src) = obj.get("contentUrl").and_then(Value::as_str) {
+                    push(src, obj.get("name").and_then(Value::as_str));
+                }
+            }
+            for child in obj.values() {
+                collect_video_objects(child, push);
+            }
+        }
+        Value::Array(array) => {
+            for child in array {
+                collect_video_objects(child, push);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Video addresses written into a page: `<video>`/`<source>` tags and direct stream or file links
+/// (including ones escaped inside scripts as `https:\/\/...`). Streams come before plain files.
+/// It reads only what is in the page. Players that build the address with scripts, sit behind a
+/// login or are protected will not show up here.
+fn scan_page_for_media(html: &str, base: &str) -> Vec<String> {
+    let Ok(base) = reqwest::Url::parse(base) else {
+        return Vec::new();
+    };
+    let text = html.replace("\\/", "/").replace("&amp;", "&");
+    let mut found: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |raw: &str| {
+        let raw = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+        if raw.is_empty() || raw.starts_with("data:") || raw.starts_with("blob:") {
+            return;
+        }
+        if found.len() >= MAX_ENTRIES || raw.len() > 4096 {
+            return;
+        }
+        if let Ok(u) = checked_url(raw, Some(&base)) {
+            if media_path(u.as_str()) {
+                let u = u.to_string();
+                if seen.insert(u.clone()) {
+                    found.push(u);
+                }
+            }
+        }
+    };
+    // Tag attributes: src="..." on video/source tags.
+    let lower = text.to_ascii_lowercase();
+    for tag in ["<video", "<source"] {
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(tag) {
+            let start = from + i;
+            let end = lower[start..].find('>').map_or(lower.len(), |e| start + e);
+            let chunk = &text[start..end];
+            if let Some(k) = chunk.to_ascii_lowercase().find("src=") {
+                let rest = &chunk[k + 4..];
+                let q = rest.chars().next().unwrap_or(' ');
+                let val = if q == '"' || q == '\'' {
+                    rest[1..].split(q).next().unwrap_or("")
+                } else {
+                    rest.split(|c: char| c.is_whitespace() || c == '>')
+                        .next()
+                        .unwrap_or("")
+                };
+                push(val);
+            }
+            from = end.max(start + tag.len());
+        }
+    }
+    // Any absolute link to a stream or file.
+    for scheme in ["https://", "http://"] {
+        let mut from = 0;
+        while let Some(i) = text[from..].find(scheme) {
+            let start = from + i;
+            let tail = &text[start..];
+            let end = tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | ')' | ',')
+                })
+                .unwrap_or(tail.len());
+            push(&tail[..end]);
+            from = start + end.max(scheme.len());
+        }
+    }
+    // Streams first: they carry their own quality ladder and seek well.
+    found.sort_by_key(|u| {
+        let l = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
+        if l.ends_with(".m3u8") || l.ends_with(".mpd") {
+            0
+        } else {
+            1
+        }
+    });
+    found
+}
+
+/// Parse declarative player data only. A playlist item is one video, not one item per quality.
+pub fn player_json(text: &str, page: &Url) -> Result<Catalog> {
+    use serde_json::Value;
+    if text.len() > MAX_BYTES {
+        bail!("Player data exceeds 2 MiB");
+    }
+    let base = checked_url(page.as_str(), None)?;
+    let root: Value = serde_json::from_str(text).map_err(|_| anyhow!("Invalid player JSON"))?;
+    let mut player = PlayerInfo::new(&base);
+    let (entries, skipped) = player_entries(&root, &base, &mut player)?;
+    let name =
+        player_title(&root).unwrap_or_else(|| base.host_str().unwrap_or("Player").to_owned());
+    Ok(Catalog {
+        name,
+        source_url: base.into(),
+        player: (entries.len() == 1).then_some(player),
+        entries,
+        skipped,
+    })
+}
+
+fn player_title(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    value
+        .get("title")
+        .or_else(|| value.get("name"))
+        .and_then(Value::as_str)
+        .and_then(|s| label(s).ok())
+}
+
+fn player_entries(
+    root: &serde_json::Value,
+    base: &Url,
+    player: &mut PlayerInfo,
+) -> Result<(Vec<CatalogEntry>, usize)> {
+    use serde_json::Value;
+    player.read_tracks(root, base);
+    // Read only named, declarative player objects. Do not execute scripts or
+    // treat arbitrary URLs in application state as playable media.
+    let mut root = root;
+    for pointer in [
+        "/player",
+        "/video",
+        "/data/player",
+        "/props/pageProps/player",
+    ] {
+        if let Some(config) = root.pointer(pointer).filter(|v| v.is_object()) {
+            root = config;
+            player.read_tracks(root, base);
+            break;
+        }
+    }
+    let items = match root.get("playlist") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(_) => bail!("Invalid player playlist"),
+        None => std::slice::from_ref(root),
+    };
+    if items.len() > MAX_ENTRIES {
+        bail!("Too many player items");
+    }
+    let mut entries = Vec::new();
+    let mut skipped = 0;
+    let mut seen = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        if items.len() == 1 && root.get("playlist").is_some() {
+            player.read_tracks(item, base);
+        }
+        let sources = match item.get("sources") {
+            Some(Value::Array(sources)) => sources.as_slice(),
+            Some(source) => std::slice::from_ref(source),
+            None => std::slice::from_ref(item),
+        };
+        let mut urls = Vec::new();
+        for source in sources {
+            if source
+                .get("drm")
+                .is_some_and(|v| !v.is_null() && v != false)
+            {
+                continue;
+            }
+            let raw = ["file", "src", "contentUrl", "streamUrl"]
+                .iter()
+                .find_map(|key| source.get(*key).and_then(Value::as_str))
+                .or_else(|| {
+                    item.get("sources").and_then(|_| {
+                        source
+                            .as_str()
+                            .or_else(|| source.get("url").and_then(Value::as_str))
+                    })
+                });
+            let Some(raw) = raw else { continue };
+            let Ok(url) = checked_url(raw.trim(), Some(base)) else {
+                continue;
+            };
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+            if urls.len() == MAX_ENCODINGS {
+                break;
+            }
+        }
+        let mut urls = urls.into_iter();
+        let Some(url) = urls.next() else {
+            skipped += 1;
+            continue;
+        };
+        if seen.insert(url.clone()) {
+            entries.push(CatalogEntry {
+                name: player_title(item).unwrap_or_else(|| format!("Video {}", index + 1)),
+                url: url.into(),
+                alternatives: urls.map(String::from).collect(),
+                logo: None,
+                group: None,
+            });
+        }
+    }
+    if entries.is_empty() {
+        bail!("Player data has no public HTTPS media");
+    }
+    Ok((entries, skipped))
+}
+
+fn page_videos(text: &str, page: Url) -> Result<Catalog> {
+    use scraper::{Html, Selector};
+    let doc = Html::parse_document(text);
+    let select = |css: &str| Selector::parse(css).unwrap();
+    let base = doc
+        .select(&select("base[href]"))
+        .next()
+        .and_then(|el| el.attr("href"))
+        .map(|href| checked_url(href.trim(), Some(&page)))
+        .transpose()?
+        .unwrap_or_else(|| page.clone());
+    let mut player = PlayerInfo::new(&page);
+    let name = doc
+        .select(&select(r#"meta[property="og:title"]"#))
+        .find_map(|el| label(el.attr("content")?).ok())
+        .or_else(|| {
+            doc.select(&select("title"))
+                .next()
+                .and_then(|el| label(&el.text().collect::<String>()).ok())
+        })
+        .unwrap_or_else(|| page.host_str().unwrap_or("Page").to_owned());
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut skipped = 0;
+    for (i, video) in doc.select(&select("video")).enumerate() {
+        if i >= MAX_ENTRIES {
+            bail!("Page exceeds 10000 videos");
+        }
+        // Child sources are alternate encodings of the same video.
+        let children = video
+            .child_elements()
+            .filter(|el| el.value().name() == "source");
+        let mut encodings = Vec::new();
+        for url in std::iter::once(video)
+            .chain(children)
+            .flat_map(|el| [el.attr("src"), el.attr("data-src")])
+            .flatten()
+            .filter_map(|src| checked_url(src.trim(), Some(&base)).ok())
+        {
+            if !encodings.contains(&url) {
+                encodings.push(url);
+            }
+            if encodings.len() == MAX_ENCODINGS {
+                break;
+            }
+        }
+        let mut encodings = encodings.into_iter();
+        let Some(url) = encodings.next() else {
+            skipped += 1;
+            continue;
+        };
+        if seen.insert(url.clone()) {
+            let name = video
+                .attr("aria-label")
+                .or_else(|| video.attr("title"))
+                .and_then(|s| label(s).ok())
+                .unwrap_or_else(|| format!("Video {}", i + 1));
+            entries.push(CatalogEntry {
+                name,
+                url: url.to_string(),
+                alternatives: encodings.map(String::from).collect(),
+                logo: None,
+                group: None,
+            });
+        }
+    }
+    let parse_sources = entries.is_empty();
+    if entries.len() <= 1 {
+        for track in doc.select(&select("video track[kind][src]")) {
+            player.track(
+                track.attr("kind").unwrap_or_default(),
+                track.attr("src").unwrap_or_default(),
+                &base,
+            );
+        }
+        for element in doc.select(&select(
+            r#"video[data-setup], script[type="application/json"]"#,
+        )) {
+            let raw = element
+                .attr("data-setup")
+                .map(str::to_owned)
+                .unwrap_or_else(|| element.text().collect::<String>());
+            let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if !parse_sources {
+                player.read_tracks(&data, &base);
+                continue;
+            }
+            if let Ok((videos, _)) = player_entries(&data, &base, &mut player) {
+                for entry in videos {
+                    if entries.len() >= MAX_ENTRIES {
+                        bail!("Too many videos on page");
+                    }
+                    if seen.insert(Url::parse(&entry.url)?) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        let mut push = |src: &str, title: Option<&str>| {
+            let Ok(url) = checked_url(src.trim(), Some(&base)) else {
+                return;
+            };
+            if entries.len() < MAX_ENTRIES && seen.insert(url.clone()) {
+                entries.push(CatalogEntry {
+                    name: title
+                        .and_then(|s| label(s).ok())
+                        .unwrap_or_else(|| format!("Video {}", entries.len() + 1)),
+                    url: url.into(),
+                    group: None,
+                    alternatives: Vec::new(),
+                    logo: None,
+                });
+            }
+        };
+        for script in doc.select(&select(r#"script[type="application/ld+json"]"#)) {
+            if let Ok(json) =
+                serde_json::from_str::<serde_json::Value>(&script.text().collect::<String>())
+            {
+                collect_video_objects(&json, &mut push);
+            }
+        }
+        for tag in doc.select(&select(r#"meta[name="twitter:player:stream"], meta[itemprop="contentUrl"], meta[property="og:video:secure_url"], meta[property="og:video:url"], meta[property="og:video"]"#)) {
+            if let Some(src) = tag.attr("content") {
+                if !tag.attr("property").is_some_and(|v| v.starts_with("og:")) || media_path(src) {
+                    push(src, None);
+                }
+            }
+        }
+        for tag in doc.select(&select("a[href], link[as=video][href]")) {
+            if let Some(src) = tag.attr("href").filter(|s| media_path(s)) {
+                push(src, tag.attr("title"));
+            }
+        }
+    }
+    if entries.is_empty() {
+        for (i, url) in scan_page_for_media(text, base.as_str())
+            .into_iter()
+            .enumerate()
+        {
+            entries.push(CatalogEntry {
+                name: format!("Video {}", i + 1),
+                url,
+                group: None,
+                alternatives: Vec::new(),
+                logo: None,
+            });
+        }
+    }
+    if entries.is_empty() {
+        bail!("No public HTTPS video sources found. Script-loaded or embedded players may need a direct media link.");
+    }
+    Ok(Catalog {
+        name,
+        player: (entries.len() == 1).then_some(player),
+        entries,
+        source_url: page.to_string(),
+        skipped,
+    })
+}
+
 pub fn parse_catalog(text: &str, base_url: &str) -> Result<Catalog> {
     if text.len() > MAX_BYTES {
         bail!("Catalog exceeds 2 MiB");
     }
     let base = checked_url(base_url, None)?;
     let text = text.trim_start_matches('\u{feff}').trim();
+    if text.starts_with('<') {
+        return page_videos(text, base);
+    }
     let is_json = text.starts_with('{');
     let (name, items) = if is_json {
+        let raw: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| anyhow!("Invalid JSON catalog schema"))?;
+        if raw.get("items").is_none() && raw.get("version").is_none() {
+            return player_json(text, &base);
+        }
+        // Deserialize from the original text so duplicate catalog keys are rejected.
         let json: JsonCatalog =
             serde_json::from_str(text).map_err(|_| anyhow!("Invalid JSON catalog schema"))?;
         if json.version != 1 {
@@ -321,6 +786,8 @@ pub fn parse_catalog(text: &str, base_url: &str) -> Result<Catalog> {
                 name: label(&item.name)?,
                 url: checked_url(&item.url, Some(&base))?.to_string(),
                 group: item.group.as_deref().map(label).transpose()?,
+                alternatives: Vec::new(),
+                logo: item.logo.clone(),
             })
         })();
         let entry = match parsed {
@@ -343,6 +810,7 @@ pub fn parse_catalog(text: &str, base_url: &str) -> Result<Catalog> {
     }
     Ok(Catalog {
         name,
+        player: None,
         entries,
         source_url: base.to_string(),
         skipped,
@@ -406,39 +874,31 @@ fn worker<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
     result
 }
 
-/// Recheck immediately before playback, on a worker thread. This checks URL/DNS
-/// only; it cannot pin libmpv's DNS or constrain its nested network requests.
-pub fn validate_media_url(input: &str) -> Result<String> {
-    worker(async {
-        Ok(validate(input, None, &mut DnsCache::new())
-            .await?
-            .to_string())
-    })
-}
-
 /// Validate and pin the initial media host on a synchronous worker thread.
 /// Engine HTTP requests use only the checked public DNS answer, without cookies,
 /// proxies, or redirects. Libmpv's nested manifest requests remain uncontrolled.
 /// Use this client only for the input URL's host; other hosts are not pinned.
 pub fn media_client(input: &str) -> Result<reqwest::Client> {
-    worker(async {
-        let url = checked_url(input, None)?;
-        let addresses = resolve(&url, &mut DnsCache::new()).await?;
-        // checked_url normalizes trailing dots; pin the original spelling too
-        // because the engine requests the caller's URL, not the normalized URL.
-        let original = Url::parse(input).map_err(|_| anyhow!("Invalid URL"))?;
-        reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(Policy::none())
-            .cookie_store(false)
-            .referer(false)
-            .timeout(TIMEOUT)
-            .resolve_to_addrs(url.host_str().unwrap(), &addresses)
-            .resolve_to_addrs(original.host_str().unwrap(), &addresses)
-            .build()
-            .map_err(|_| anyhow!("Could not create media client"))
-    })
+    worker(public_client(input))
+}
+
+pub async fn public_client(input: &str) -> Result<reqwest::Client> {
+    let url = checked_url(input, None)?;
+    let addresses = resolve(&url, &mut DnsCache::new()).await?;
+    // checked_url normalizes trailing dots; pin the original spelling too
+    // because the engine requests the caller's URL, not the normalized URL.
+    let original = Url::parse(input).map_err(|_| anyhow!("Invalid URL"))?;
+    reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(Policy::none())
+        .cookie_store(false)
+        .referer(false)
+        .timeout(TIMEOUT)
+        .resolve_to_addrs(url.host_str().unwrap(), &addresses)
+        .resolve_to_addrs(original.host_str().unwrap(), &addresses)
+        .build()
+        .map_err(|_| anyhow!("Could not create media client"))
 }
 
 /// Fetch at most 2 MiB with a 20-second whole-import deadline, three redirects,
@@ -446,74 +906,288 @@ pub fn media_client(input: &str) -> Result<reqwest::Client> {
 /// Every hop uses a fresh client pinned to the complete validated DNS answer.
 pub fn fetch_catalog(input: &str) -> Result<Catalog> {
     worker(async {
-        let mut cache = DnsCache::new();
-        let mut url = validate(input, None, &mut cache).await?;
-        let original = url.to_string();
-        for hop in 0..=3 {
-            let addresses = resolve(&url, &mut cache).await?;
-            let client = reqwest::Client::builder()
-                .redirect(Policy::none())
-                .no_proxy()
-                .https_only(true)
-                .referer(false)
-                .timeout(TIMEOUT)
-                .connect_timeout(Duration::from_secs(5))
-                .resolve_to_addrs(url.host_str().unwrap(), &addresses)
-                .build()
-                .map_err(|_| anyhow!("Could not create catalog client"))?;
-            let mut response = client
-                .get(url.clone())
-                .send()
+        let (text, url) = fetch_document(input).await?;
+        let mut catalog = discover(&text, url.as_str()).await?;
+        catalog.source_url = checked_url(input, None)?.into();
+        Ok(catalog)
+    })
+}
+
+fn player_frames(text: &str, page: &Url) -> Vec<Url> {
+    use scraper::{Html, Selector};
+    let doc = Html::parse_document(text);
+    let base = doc
+        .select(&Selector::parse("base[href]").unwrap())
+        .next()
+        .and_then(|tag| tag.attr("href"))
+        .and_then(|s| checked_url(s.trim(), Some(page)).ok());
+    let mut seen = HashSet::new();
+    doc.select(&Selector::parse("iframe, meta[name='twitter:player']").unwrap())
+        .filter_map(|tag| {
+            let src = tag
+                .attr("data-src")
+                .or_else(|| tag.attr("src"))
+                .or_else(|| tag.attr("content"))?;
+            let url = checked_url(src.trim(), Some(base.as_ref().unwrap_or(page))).ok()?;
+            let path = url.path().to_ascii_lowercase();
+            let is_player = tag.value().name() == "meta"
+                || tag.attr("allowfullscreen").is_some()
+                || tag
+                    .attr("allow")
+                    .is_some_and(|a| a.contains("fullscreen") || a.contains("autoplay"))
+                || ["/embed", "/player", "/video"]
+                    .iter()
+                    .any(|part| path.contains(part));
+            (is_player && url != *page && seen.insert(url.clone())).then_some(url)
+        })
+        .take(3)
+        .collect()
+}
+
+/// Only follow a single layer of player embeds, never arbitrary child links.
+pub async fn discover(text: &str, base: &str) -> Result<Catalog> {
+    let original = match parse_catalog(text, base) {
+        Ok(catalog) => return Ok(catalog),
+        Err(e) => e,
+    };
+    if text.len() > MAX_BYTES || !text.trim_start().starts_with('<') {
+        return Err(original);
+    }
+    let page = checked_url(base, None)?;
+    let frames = player_frames(text, &page);
+    let results = futures_util::future::join_all(frames.into_iter().map(|frame| async move {
+        let (body, url) =
+            tokio::time::timeout(Duration::from_secs(6), fetch_document(frame.as_str()))
                 .await
-                .map_err(|_| anyhow!("Catalog request failed"))?;
-            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                if hop == 3 {
-                    bail!("Catalog exceeds three redirects");
-                }
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| anyhow!("Invalid catalog redirect"))?;
-                url = validate(location, Some(&url), &mut cache).await?;
-                continue;
+                .ok()?
+                .ok()?;
+        if !body.trim_start().starts_with('<') {
+            return None;
+        }
+        page_videos(&body, url).ok()
+    }))
+    .await;
+    let mut results = results.into_iter().flatten().collect::<Vec<_>>();
+    if results.len() == 1 {
+        let mut embedded = results.pop().unwrap();
+        embedded.source_url = page.into();
+        return Ok(embedded);
+    }
+    let mut seen = HashSet::new();
+    let entries: Vec<_> = results
+        .into_iter()
+        .flat_map(|c| c.entries)
+        .filter(|entry| seen.insert(entry.url.clone()))
+        .take(MAX_ENTRIES)
+        .collect();
+    if entries.is_empty() {
+        return Err(original);
+    }
+    Ok(Catalog {
+        name: page.host_str().unwrap_or("Page").to_owned(),
+        player: None,
+        source_url: page.into(),
+        entries,
+        skipped: 0,
+    })
+}
+
+async fn fetch_document(input: &str) -> Result<(String, Url)> {
+    let mut cache = DnsCache::new();
+    let mut url = validate(input, None, &mut cache).await?;
+    for hop in 0..=3 {
+        let addresses = resolve(&url, &mut cache).await?;
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .https_only(true)
+            .referer(false)
+            .timeout(TIMEOUT)
+            .connect_timeout(Duration::from_secs(5))
+            .resolve_to_addrs(url.host_str().unwrap(), &addresses)
+            .build()
+            .map_err(|_| anyhow!("Could not create catalog client"))?;
+        let mut response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|_| anyhow!("Catalog request failed"))?;
+        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop == 3 {
+                bail!("Catalog exceeds three redirects");
             }
-            if !response.status().is_success() {
-                bail!("Catalog server returned an unsuccessful status");
-            }
-            if response
-                .content_length()
-                .is_some_and(|n| n > MAX_BYTES as u64)
-            {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow!("Invalid catalog redirect"))?;
+            url = validate(location, Some(&url), &mut cache).await?;
+            continue;
+        }
+        if !response.status().is_success() {
+            bail!("Catalog server returned an unsuccessful status");
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_BYTES as u64)
+        {
+            bail!("Catalog exceeds 2 MiB");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| anyhow!("Could not read catalog body"))?
+        {
+            if chunk.len() > MAX_BYTES - bytes.len() {
                 bail!("Catalog exceeds 2 MiB");
             }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| anyhow!("Could not read catalog body"))?
-            {
-                if chunk.len() > MAX_BYTES - bytes.len() {
-                    bail!("Catalog exceeds 2 MiB");
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            let text = std::str::from_utf8(&bytes).map_err(|_| anyhow!("Catalog must be UTF-8"))?;
-            // Entry hosts are validated syntactically here and re-resolved against the
-            // public-address policy by `validate_media_url` immediately before playback,
-            // so one dead or exotic host cannot reject an otherwise good catalog.
-            let mut catalog = parse_catalog(text, url.as_str())?;
-            catalog.source_url = original;
-            return Ok(catalog);
+            bytes.extend_from_slice(&chunk);
         }
-        unreachable!()
-    })
+        let text = String::from_utf8(bytes).map_err(|_| anyhow!("Catalog must be UTF-8"))?;
+        return Ok((text, url));
+    }
+    unreachable!()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     const BASE: &str = "https://catalog.example.org/path/list.json";
+
+    #[test]
+    fn video_page_preserves_order_and_filters_sources() {
+        let page = parse_catalog(r#"<title>Clips</title><base href="../media/">
+            <video title="First" src="one.mp4?a=1&amp;b=2"></video>
+            <video><source src="http://localhost/bad"><source data-src="two.webm"><source src="alt.mp4"></video>
+            <video src="two.webm"></video><video src="https://127.0.0.1/private"></video>"#,
+            "https://example.org/pages/list").unwrap();
+        assert_eq!(page.name, "Clips");
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].name, "First");
+        assert_eq!(
+            page.entries[0].url,
+            "https://example.org/media/one.mp4?a=1&b=2"
+        );
+        assert_eq!(page.entries[1].url, "https://example.org/media/two.webm");
+        assert_eq!(
+            page.entries[1].alternatives,
+            ["https://example.org/media/alt.mp4"]
+        );
+        assert_eq!(page.skipped, 1);
+        assert!(parse_catalog("<video src='blob:abc'></video>", "https://example.org").is_err());
+    }
+
+    #[test]
+    fn structured_video_metadata_and_relative_download_links() {
+        let page = parse_catalog(
+            r#"<script type="application/ld+json">{"@graph":[
+            {"@type":"VideoObject","name":"Episode","contentUrl":"../media?id=42"},
+            {"@type":"VideoObject","contentUrl":"https://127.0.0.1/private"}]}</script>
+            <meta name="twitter:player:stream" content="../media?id=42">
+            <meta property="og:video" content="/player.html">
+            <a href="./more.webm?x=2">Next</a>"#,
+            BASE,
+        )
+        .unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].name, "Episode");
+        assert_eq!(
+            page.entries[0].url,
+            "https://catalog.example.org/media?id=42"
+        );
+        assert_eq!(
+            page.entries[1].url,
+            "https://catalog.example.org/path/more.webm?x=2"
+        );
+    }
+
+    #[test]
+    fn only_bounded_public_player_frames_are_candidates() {
+        let frames = player_frames(
+            r#"<base href="/media/">
+            <iframe src="https://127.0.0.1/embed/1"></iframe>
+            <iframe src="http://example.org/player"></iframe><iframe src="/ads"></iframe>
+            <iframe data-src="clip" allowfullscreen></iframe><iframe src="clip" allowfullscreen></iframe>
+            <iframe src="/embed/2"></iframe><meta name="twitter:player" content="/player/3">
+            <iframe src="/embed/4"></iframe>"#,
+            &Url::parse(BASE).unwrap(),
+        );
+        assert_eq!(
+            frames.iter().map(Url::path).collect::<Vec<_>>(),
+            ["/media/clip", "/embed/2", "/player/3"]
+        );
+    }
+
+    #[test]
+    fn embedded_player_resolves_video_and_track_without_scripts() {
+        let page = parse_catalog(r#"<base href="/content/">
+            <script type="application/json">{
+              "player":{"sources":[{"file":"movie.m3u8"}],"tracks":[{"kind":"captions","src":"en.vtt"},{"kind":"thumbnails","file":"thumbs.vtt"}]}}
+            </script>"#, "https://media.example.org/watch?language=en").unwrap();
+        assert_eq!(
+            page.entries[0].url,
+            "https://media.example.org/content/movie.m3u8"
+        );
+        let player = page.player.unwrap();
+        assert_eq!(player.origin, "https://media.example.org");
+        assert_eq!(player.thumbnail.unwrap().path(), "/content/thumbs.vtt");
+    }
+
+    #[test]
+    fn native_video_setup_and_preview_track_are_validated() {
+        let page = parse_catalog(
+            r#"<video data-setup='{"sources":[{"src":"clip.mpd"}]}'>
+            <track kind="metadata" src="https://127.0.0.1/thumbs.vtt">
+            <track kind="subtitles" src="captions.vtt">
+            <track kind="metadata" src="previews.vtt"></video>"#,
+            BASE,
+        )
+        .unwrap();
+        assert_eq!(
+            page.entries[0].url,
+            "https://catalog.example.org/path/clip.mpd"
+        );
+        assert_eq!(
+            page.player.unwrap().thumbnail.unwrap().path(),
+            "/path/previews.vtt"
+        );
+        assert!(parse_catalog(
+            r#"<div id="root"></div><script type="module" src="/app.js"></script>"#,
+            BASE
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn player_json_preserves_playlist_items_not_quality_variants() {
+        let json = r#"{"playlist":[{"title":"Pilot","sources":[{"src":"http://bad.example.org/1"},{"file":"../a.mp4"},{"url":"/a.webm"},"/a.webm"]},{"title":"Second","streamUrl":"//cdn.example.org/movie.m3u8"}]}"#;
+        let page = parse_catalog(json, BASE).unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].url, "https://catalog.example.org/a.mp4");
+        assert_eq!(
+            page.entries[0].alternatives,
+            ["https://catalog.example.org/a.webm"]
+        );
+        assert_eq!(page.entries[1].url, "https://cdn.example.org/movie.m3u8");
+        let inline = format!(r#"<script type="application/json">{json}</script>"#);
+        assert_eq!(
+            parse_catalog(&inline, BASE).unwrap().entries[1].name,
+            "Second"
+        );
+    }
+
+    #[test]
+    fn player_data_rejects_unsafe_or_unrelated_targets() {
+        for json in [
+            r#"{"sources":["https://127.0.0.1/internal"]}"#,
+            r#"{"url":"https://example.org/account"}"#,
+            r#"{"sources":[{"drm":true,"file":"movie.mp4"}]}"#,
+            r#"{"file":"file:///secret"}"#,
+        ] {
+            assert!(parse_catalog(json, BASE).is_err());
+        }
+    }
 
     #[test]
     fn json_relative_and_dedup() {
@@ -534,6 +1208,22 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn users_episode_playlist_parses() {
+        let t = std::fs::read_to_string("/Users/aryans.rao/Downloads/Doraemon-Hindi.m3u").unwrap();
+        let c = parse_catalog(&t, "https://example.org/").unwrap();
+        eprintln!("entries={} skipped={} first={} {:?} last={}", c.entries.len(), c.skipped, c.entries[0].name, c.entries[0].group, c.entries.last().unwrap().name);
+        assert_eq!(c.entries.len() + c.skipped, 585);
+    }
+
+    #[test]
+    fn m3u_reads_only_https_logos() {
+        let c = parse_catalog("#EXTM3U\n#EXTINF:-1 tvg-logo=\"https://img.example.org/a.png\" group-title=\"News\",A\nhttps://example.org/a.m3u8\n#EXTINF:-1 tvg-logo=\"http://img.example.org/b.png\",B\nhttps://example.org/b.m3u8\n", BASE).unwrap();
+        assert_eq!(c.entries[0].logo.as_deref(), Some("https://img.example.org/a.png"));
+        assert_eq!(c.entries[1].logo, None);
+    }
+
+    #[test]
     fn m3u_skips_non_https_entries_but_json_stays_strict() {
         let c = parse_catalog(
             "#EXTM3U\n#EXTINF:-1,Plain\nhttp://example.org/a.m3u8\n#EXTINF:-1,Good\nhttps://example.org/b.m3u8\n",
@@ -541,8 +1231,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!((c.entries.len(), c.skipped), (1, 1));
-        assert!(parse_catalog("#EXTM3U\n#EXTINF:-1,Plain\nhttp://example.org/a.m3u8\n", BASE).is_err());
-        let json = r#"{"version":1,"name":"T","items":[{"name":"A","url":"http://example.org/a"}]}"#;
+        assert!(parse_catalog(
+            "#EXTM3U\n#EXTINF:-1,Plain\nhttp://example.org/a.m3u8\n",
+            BASE
+        )
+        .is_err());
+        let json =
+            r#"{"version":1,"name":"T","items":[{"name":"A","url":"http://example.org/a"}]}"#;
         assert!(parse_catalog(json, BASE).is_err());
     }
 
@@ -638,7 +1333,7 @@ mod tests {
         ] {
             assert!(checked_url(url, None).is_err());
         }
-        assert!(validate_media_url("https://127.0.0.1/private?secret").is_err());
+        assert!(media_client("https://127.0.0.1/private?secret").is_err());
         assert!(fetch_catalog("https://[::1]/private?secret").is_err());
     }
 
@@ -654,5 +1349,44 @@ mod tests {
         let items = vec![serde_json::json!({"name":"A","url":"/same"}); MAX_ENTRIES + 1];
         let text = serde_json::json!({"version":1,"name":"TV","items":items}).to_string();
         assert!(parse_catalog(&text, BASE).is_err());
+    }
+}
+
+#[cfg(test)]
+mod page_scan_tests {
+    use super::scan_page_for_media;
+
+    #[test]
+    fn finds_video_tags_streams_and_escaped_links() {
+        let html = r#"
+            <video controls src="/media/ep1.mp4"></video>
+            <video><source src='clip.webm' type="video/webm"></video>
+            <script>var cfg = {"file":"https:\/\/cdn.example.com\/live\/index.m3u8?token=a&amp;b=1"};</script>
+            <img src="/poster.jpg"><a href="/about">about</a>
+        "#;
+        let got = scan_page_for_media(html, "https://site.example.com/watch/1");
+        assert_eq!(
+            got[0],
+            "https://cdn.example.com/live/index.m3u8?token=a&b=1"
+        ); // streams first
+        assert!(got.contains(&"https://site.example.com/media/ep1.mp4".to_string()));
+        assert!(got.contains(&"https://site.example.com/watch/clip.webm".to_string()));
+        assert!(!got
+            .iter()
+            .any(|u| u.contains("poster") || u.contains("about")));
+    }
+
+    #[test]
+    fn page_fallback_validates_and_queues_multiple_links() {
+        let html = r#"<script>let links = ["https://127.0.0.1/bad.mp4", "http://cdn.example.com/plain.mp4", "https://cdn.example.com/one.mp4", "https://cdn.example.com/two.m3u8", "https://cdn.example.com/one.mp4"]</script>"#;
+        let page = super::parse_catalog(html, "https://example.com/watch").unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].url, "https://cdn.example.com/two.m3u8");
+        assert_eq!(page.entries[1].url, "https://cdn.example.com/one.mp4");
+    }
+
+    #[test]
+    fn page_without_video_gives_nothing() {
+        assert!(scan_page_for_media("<html><p>hello</p></html>", "https://a.example/").is_empty());
     }
 }

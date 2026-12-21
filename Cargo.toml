@@ -14,6 +14,7 @@ flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.4.4"
 hkdf = "0.13.0"
+hmac = "0.13.0"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 libloading = "0.8"
 ml-dsa = "0.1.3"
@@ -23,19 +24,53 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dy
 reqwest = { version = "0.12", default-features = false, features = ["cookies", "default-tls", "http2", "json", "stream", "multipart"] }
 resvg = "0.45"
 rfd = "0.15"
+
 rustfft = "6"
+scraper = { version = "0.24", default-features = false }
 serde = { version = "1", features = ["derive"] }
+socket2 = { version = "0.6", features = ["all"] }
 serde_json = "1"
 sha2 = "0.11.3"
 tokio = { version = "1", features = ["full"] }
 zeroize = "1.9.2"
+mdns-sd = "0.23.1"
+native-tls = "0.2.18"
+webrtc = "0.17.1"
+rumqttc = "0.25.1"
+argon2 = "0.6"
+librqbit = "9.1.0"
+zstd = "0.13"
+
+[dev-dependencies]
+sha1 = "0.10"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSApplication"] }
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSURL", "NSString"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSURL", "NSString", "NSError"] }
 security-framework = "3.7.0"
+objc2-local-authentication = { version = "0.3", features = ["LAContext", "LAError", "LABiometryType", "block2"] }
+block2 = "0.6"
+
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+windows = { version = "0.61", features = ["Security_Credentials_UI", "Foundation", "Win32_Foundation", "Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_System_WinRT"] }
 
 [profile.release]
 lto = "thin"
 codegen-units = 4
+
+# Password stretching is deliberately slow; keep it quick in test builds.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3

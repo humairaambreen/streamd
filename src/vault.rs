@@ -105,6 +105,16 @@ fn write_seed(dir: &Path, name: &str, seed: &[u8]) {
 }
 
 fn load_or_create_seeds(dir: &Path, create: bool) -> Option<Seeds> {
+    if let Some((d, s)) = unlocked().lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if d == dir {
+            return Some(Seeds { kem: s.kem, dsa: s.dsa });
+        }
+    }
+    // Protected by a passphrase and not yet unlocked: never fall back to plain seeds or make new
+    // ones, or the existing files would become unreadable.
+    if locked_file(dir).exists() {
+        return None;
+    }
     let mut s = Seeds { kem: [0; 64], dsa: [0; 32] };
     let kem = read_seed(dir, "kem", &mut s.kem);
     let dsa = read_seed(dir, "dsa", &mut s.dsa);
@@ -121,8 +131,250 @@ fn load_or_create_seeds(dir: &Path, create: bool) -> Option<Seeds> {
     Some(s)
 }
 
+// ---------------------------------------------------------------------------
+// Optional passphrase: the seeds are stored wrapped, and only live in memory once unlocked.
+// ---------------------------------------------------------------------------
+
+const WRAP_INFO: &[u8] = b"streamd seed wrap v1";
+
+#[derive(Serialize, Deserialize)]
+struct Wrapped {
+    v: u32,
+    #[serde(default)]
+    kdf: String,
+    #[serde(default)]
+    rounds: u32,
+    salt: String,
+    nonce: String,
+    body: String,
+}
+
+fn unlocked() -> &'static std::sync::Mutex<Option<(PathBuf, Seeds)>> {
+    static U: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, Seeds)>>> = std::sync::OnceLock::new();
+    static PIN: std::sync::Once = std::sync::Once::new();
+    let m = U.get_or_init(Default::default);
+    // The unlocked keys live here, in a static that never moves: keep it out of swap.
+    PIN.call_once(|| crate::harden::pin(std::ptr::from_ref(m).cast(), std::mem::size_of_val(m)));
+    m
+}
+
+fn locked_file(dir: &Path) -> PathBuf {
+    dir.join(".seeds.locked")
+}
+
+/// A passphrase is set for this folder.
+pub fn has_passphrase(dir: &Path) -> bool {
+    locked_file(dir).exists()
+}
+
+/// A passphrase is set and hasn't been entered yet in this run.
+pub fn is_locked(dir: &Path) -> bool {
+    has_passphrase(dir)
+        && !unlocked().lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(d, _)| d == dir)
+}
+
+const ARGON: &str = "argon2id";
+
+fn wrap_key(pass: &str, salt: &[u8], rounds: u32, kdf: &str) -> Result<[u8; 32], VaultError> {
+    let stretched = if kdf == ARGON {
+        crate::party_crypto::argon2id(pass, salt).ok_or(VaultError::Crypto)?
+    } else {
+        crate::party_crypto::stretch_n(pass, salt, rounds)
+    };
+    let mut key = [0u8; 32];
+    let _ = Hkdf::<Sha256>::new(Some(salt), &stretched).expand(WRAP_INFO, &mut key);
+    Ok(key)
+}
+
+fn write_private(p: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| VaultError::Io(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, p).map_err(|e| VaultError::Io(e.to_string()))
+}
+
+fn wrap_seeds(s: &Seeds, pass: &str) -> Result<Vec<u8>, VaultError> {
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut salt).map_err(|_| VaultError::Crypto)?;
+    getrandom::fill(&mut nonce).map_err(|_| VaultError::Crypto)?;
+    let mut key = wrap_key(pass, &salt, 0, ARGON)?;
+    let mut plain = [s.kem.as_slice(), s.dsa.as_slice()].concat();
+    let body = ChaCha20Poly1305::new((&key).into())
+        .encrypt(&Nonce::from(nonce), plain.as_slice())
+        .map_err(|_| VaultError::Crypto);
+    key.zeroize();
+    plain.zeroize();
+    let w = Wrapped { v: 1, kdf: ARGON.into(), rounds: 0, salt: b64(&salt), nonce: b64(&nonce), body: b64(&body?) };
+    serde_json::to_vec(&w).map_err(|_| VaultError::Crypto)
+}
+
+fn unwrap_seeds(raw: &[u8], pass: &str) -> Result<Seeds, VaultError> {
+    let w: Wrapped = serde_json::from_slice(raw).map_err(|_| VaultError::Corrupt)?;
+    if w.v != 1 || (w.kdf != ARGON && !(100_000..=10_000_000).contains(&w.rounds)) {
+        return Err(VaultError::Corrupt);
+    }
+    let salt = unb64(&w.salt)?;
+    let nonce: [u8; 12] = unb64(&w.nonce)?.try_into().map_err(|_| VaultError::Corrupt)?;
+    let body = unb64(&w.body)?;
+    let mut key = wrap_key(pass, &salt, w.rounds, &w.kdf)?;
+    let plain = ChaCha20Poly1305::new((&key).into()).decrypt(&Nonce::from(nonce), body.as_slice());
+    key.zeroize();
+    let mut plain = plain.map_err(|_| VaultError::Crypto)?;
+    if plain.len() != 96 {
+        plain.zeroize();
+        return Err(VaultError::Corrupt);
+    }
+    let mut s = Seeds { kem: [0; 64], dsa: [0; 32] };
+    s.kem.copy_from_slice(&plain[..64]);
+    s.dsa.copy_from_slice(&plain[64..]);
+    plain.zeroize();
+    Ok(s)
+}
+
+/// Enters the passphrase. `Err(Crypto)` means it was wrong.
+pub fn unlock(dir: &Path, pass: &str) -> Result<(), VaultError> {
+    let raw = std::fs::read(locked_file(dir)).map_err(|_| VaultError::Missing)?;
+    let s = unwrap_seeds(&raw, pass)?;
+    // A passphrase wrapped the old way (PBKDF2) is re-wrapped with Argon2id now that it's proven.
+    if serde_json::from_slice::<Wrapped>(&raw).is_ok_and(|w| w.kdf != ARGON) {
+        if let Ok(new) = wrap_seeds(&s, pass) {
+            let _ = write_private(&locked_file(dir), &new);
+        }
+    }
+    *unlocked().lock().unwrap_or_else(|e| e.into_inner()) = Some((dir.to_path_buf(), s));
+    Ok(())
+}
+
+/// Sets or changes the passphrase. The plain seed files are removed once the wrapped copy is safe.
+pub fn set_passphrase(dir: &Path, pass: &str) -> Result<(), VaultError> {
+    if is_locked(dir) {
+        return Err(VaultError::Crypto);
+    }
+    let seeds = load_or_create_seeds(dir, true).ok_or(VaultError::Crypto)?;
+    let wrapped = wrap_seeds(&seeds, pass)?;
+    write_private(&locked_file(dir), &wrapped)?;
+    // Check it opens before the plain copy goes.
+    let check = unwrap_seeds(&wrapped, pass)?;
+    if check.kem != seeds.kem || check.dsa != seeds.dsa {
+        return Err(VaultError::Crypto);
+    }
+    *unlocked().lock().unwrap_or_else(|e| e.into_inner()) = Some((dir.to_path_buf(), Seeds { kem: seeds.kem, dsa: seeds.dsa }));
+    let _ = std::fs::remove_file(fallback_file(dir, "kem"));
+    let _ = std::fs::remove_file(fallback_file(dir, "dsa"));
+    Ok(())
+}
+
+fn device_file(dir: &Path) -> PathBuf {
+    dir.join(".seeds.device")
+}
+
+#[derive(Serialize, Deserialize)]
+struct DeviceWrapped {
+    v: u32,
+    nonce: String,
+    body: String,
+}
+
+/// Is the passphrase right? (Opens nothing.)
+pub fn verify_passphrase(dir: &Path, pass: &str) -> bool {
+    std::fs::read(locked_file(dir)).ok().and_then(|raw| unwrap_seeds(&raw, pass).ok()).is_some()
+}
+
+/// Changes the passphrase. The current one has to be given again.
+pub fn change_passphrase(dir: &Path, old: &str, new: &str) -> Result<(), VaultError> {
+    if !verify_passphrase(dir, old) {
+        return Err(VaultError::Crypto);
+    }
+    set_passphrase(dir, new)
+}
+
+pub fn has_passkey(dir: &Path) -> bool {
+    device_file(dir).exists()
+}
+
+/// Lets the device's fingerprint or face open the app too. Needs a passphrase (the fallback) and
+/// an unlocked vault.
+pub fn enable_passkey(dir: &Path) -> Result<(), VaultError> {
+    if !has_passphrase(dir) || is_locked(dir) {
+        return Err(VaultError::Crypto);
+    }
+    let guard = unlocked().lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, s)) = guard.as_ref().filter(|(d, _)| d == dir) else { return Err(VaultError::Crypto) };
+    let mut key = [0u8; 32];
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut key).map_err(|_| VaultError::Crypto)?;
+    getrandom::fill(&mut nonce).map_err(|_| VaultError::Crypto)?;
+    let mut plain = [s.kem.as_slice(), s.dsa.as_slice()].concat();
+    let body = ChaCha20Poly1305::new((&key).into()).encrypt(&Nonce::from(nonce), plain.as_slice()).map_err(|_| VaultError::Crypto);
+    plain.zeroize();
+    drop(guard);
+    let body = body?;
+    if !crate::biometric::store_secret(&key) {
+        key.zeroize();
+        return Err(VaultError::Io("The device couldn't keep the key".into()));
+    }
+    key.zeroize();
+    let w = DeviceWrapped { v: 1, nonce: b64(&nonce), body: b64(&body) };
+    write_private(&device_file(dir), &serde_json::to_vec(&w).map_err(|_| VaultError::Crypto)?)
+}
+
+pub fn disable_passkey(dir: &Path) {
+    crate::biometric::delete_secret();
+    let _ = std::fs::remove_file(device_file(dir));
+}
+
+/// Asks for the fingerprint or face, then opens the vault. Blocks: call it off the UI thread.
+pub fn unlock_with_passkey(dir: &Path) -> Result<(), VaultError> {
+    if !has_passkey(dir) {
+        return Err(VaultError::Missing);
+    }
+    if !crate::biometric::authenticate("Unlock streamd") {
+        return Err(VaultError::Crypto);
+    }
+    let mut key: [u8; 32] = crate::biometric::load_secret().and_then(|v| v.try_into().ok()).ok_or(VaultError::Crypto)?;
+    let raw = std::fs::read(device_file(dir)).map_err(|_| VaultError::Missing)?;
+    let w: DeviceWrapped = serde_json::from_slice(&raw).map_err(|_| VaultError::Corrupt)?;
+    let nonce: [u8; 12] = unb64(&w.nonce)?.try_into().map_err(|_| VaultError::Corrupt)?;
+    let plain = ChaCha20Poly1305::new((&key).into()).decrypt(&Nonce::from(nonce), unb64(&w.body)?.as_slice());
+    key.zeroize();
+    let mut plain = plain.map_err(|_| VaultError::Crypto)?;
+    if plain.len() != 96 {
+        return Err(VaultError::Corrupt);
+    }
+    let mut s = Seeds { kem: [0; 64], dsa: [0; 32] };
+    s.kem.copy_from_slice(&plain[..64]);
+    s.dsa.copy_from_slice(&plain[64..]);
+    plain.zeroize();
+    *unlocked().lock().unwrap_or_else(|e| e.into_inner()) = Some((dir.to_path_buf(), s));
+    Ok(())
+}
+
+/// Goes back to plain seed files (only possible while unlocked).
+pub fn remove_passphrase(dir: &Path) -> Result<(), VaultError> {
+    if is_locked(dir) {
+        return Err(VaultError::Crypto);
+    }
+    let guard = unlocked().lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, s)) = guard.as_ref().filter(|(d, _)| d == dir) else { return Ok(()) };
+    write_seed(dir, "kem", &s.kem);
+    write_seed(dir, "dsa", &s.dsa);
+    drop(guard);
+    let _ = std::fs::remove_file(locked_file(dir));
+    disable_passkey(dir);
+    *unlocked().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(())
+}
+
 /// Where the long-term seeds are kept right now (for the Settings page).
 pub fn seed_location(dir: &Path) -> &'static str {
+    if locked_file(dir).exists() {
+        return "passphrase-protected file";
+    }
     if fallback_file(dir, "kem").exists() {
         return "owner-only file";
     }
@@ -361,6 +613,44 @@ mod tests {
         }
         assert!(!dir.join("speaker_0_ref.wav").exists());
         assert!(dir.join("speaker_0_ref.wav.sealed").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passphrase_wraps_the_seeds() {
+        let dir = std::env::temp_dir().join(format!("streamd-vault-pw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("secret.sealed");
+        seal_to_file(&dir, &file, b"keep me").unwrap();
+        assert!(!has_passphrase(&dir));
+
+        set_passphrase(&dir, "correct horse battery").unwrap();
+        // The plain seeds are gone and what is left holds no key bytes.
+        assert!(!fallback_file(&dir, "kem").exists() && !fallback_file(&dir, "dsa").exists());
+        assert!(!is_locked(&dir));
+        assert_eq!(open_file(&dir, &file).unwrap(), b"keep me");
+
+        // A new run: nothing opens until the passphrase is entered.
+        *unlocked().lock().unwrap() = None;
+        assert!(is_locked(&dir));
+        assert!(open_file(&dir, &file).is_err());
+        assert!(seal_to_file(&dir, &dir.join("new.sealed"), b"x").is_err());
+        assert!(!fallback_file(&dir, "kem").exists(), "must not make fresh seeds while locked");
+        assert!(matches!(unlock(&dir, "wrong passphrase"), Err(VaultError::Crypto)));
+        assert!(is_locked(&dir));
+        unlock(&dir, "correct horse battery").unwrap();
+        assert_eq!(open_file(&dir, &file).unwrap(), b"keep me");
+
+        // Changing it keeps old files readable; removing it restores plain seeds.
+        set_passphrase(&dir, "another long phrase").unwrap();
+        *unlocked().lock().unwrap() = None;
+        assert!(unlock(&dir, "correct horse battery").is_err());
+        unlock(&dir, "another long phrase").unwrap();
+        assert_eq!(open_file(&dir, &file).unwrap(), b"keep me");
+        remove_passphrase(&dir).unwrap();
+        assert!(!has_passphrase(&dir) && fallback_file(&dir, "kem").exists());
+        assert_eq!(open_file(&dir, &file).unwrap(), b"keep me");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

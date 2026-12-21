@@ -30,15 +30,17 @@ use tokio::{
     sync::{Mutex, Notify, Semaphore},
 };
 
-const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MEDIA_UA: &str = concat!("Streamd/", env!("CARGO_PKG_VERSION"));
 const CONNS: usize = 32;
-const CHUNK_BYTES: u64 = 512 << 10; // 512 KiB chunks for ultra-low seek & preview latency
+pub(crate) const CHUNK_BYTES: u64 = 512 << 10; // 512 KiB chunks for ultra-low seek & preview latency
 const AHEAD_BYTES: u64 = 512 << 20; // 512 MiB prefetch window ahead of playhead
 const READ_SLICE: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
 pub struct OpenReq {
     pub url: String,
+    pub alternatives: Vec<String>,
     pub referer: String,
     pub cookie: String,
     pub user_agent: String,
@@ -50,6 +52,8 @@ pub struct SessionMeta {
     pub id: String,
     pub name: String,
     pub media_url: String,
+    pub page_origin: Option<String>,
+    pub previews: Option<Arc<crate::previews::Track>>,
     pub is_local: bool,
 }
 
@@ -95,6 +99,9 @@ struct Session {
     bg_base: String,
     path: PathBuf,
     file: Arc<std::fs::File>,
+    cache: Option<Arc<crate::media_cache::Cache>>,
+    restored: u64,
+    detached: AtomicBool,
     state: Mutex<ChunkState>,
     seq_written: AtomicU64,
     seq_eof: AtomicBool,
@@ -106,6 +113,17 @@ struct Session {
     dead: AtomicBool,
     download_all: AtomicBool,
     thumb_cache: Mutex<HashMap<u64, Bytes>>,
+}
+
+impl Session {
+    fn stop(&self) {
+        self.dead.store(true, Relaxed);
+        self.work_notify.notify_waiters();
+        self.ready_notify.notify_waiters();
+        if self.cache.is_none() {
+            std::fs::remove_file(&self.path).ok();
+        }
+    }
 }
 
 struct YtdlPreview {
@@ -147,9 +165,65 @@ pub fn extract_youtube_id(url: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Extraction {
+    Direct(String),
+    Player,
+}
+
+fn classify_extraction(info: &serde_json::Value) -> Extraction {
+    // Never treat a playlist sample, split tracks, or a fragment as a whole file.
+    if info.get("entries").is_none()
+        && info.get("requested_formats").is_none()
+        && info.get("fragments").is_none()
+        && info["protocol"] == "https"
+        && info["is_live"] != true
+        && info["has_drm"] != true
+        && ["acodec", "vcodec"].iter().all(|key| {
+            info[*key]
+                .as_str()
+                .is_some_and(|v| !v.is_empty() && v != "none")
+        })
+    {
+        if let Some(url) = info["url"].as_str().filter(|u| u.starts_with("https://")) {
+            return Extraction::Direct(url.to_owned());
+        }
+    }
+    Extraction::Player
+}
+
+async fn extract_page(page_url: &str) -> Option<Extraction> {
+    let run = Command::new("yt-dlp")
+        .args([
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--dump-single-json",
+            "--playlist-end",
+            "1",
+            "--no-warnings",
+            "--",
+            page_url,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(25), run)
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let info = serde_json::from_slice(&out.stdout).ok()?;
+    Some(classify_extraction(&info))
+}
+
 async fn resolve_ytdl_preview_url(page_url: &str) -> Option<String> {
     let out = Command::new("yt-dlp")
         .args([
+            "--ignore-config",
+            "--no-plugin-dirs",
             "-g",
             "--no-playlist",
             "--no-warnings",
@@ -177,6 +251,10 @@ pub struct Engine {
     port: u16,
     http: reqwest::Client,
     dir: PathBuf,
+    cache_dir: PathBuf,
+    downloader: std::sync::Mutex<Option<std::process::Child>>,
+    shutting_down: AtomicBool,
+
     sess: SrvState,
     ytdl: YtdlMap,
     thumb_sem: Semaphore,
@@ -184,19 +262,27 @@ pub struct Engine {
 
 // ---------- cross-platform positional file I/O ----------
 #[cfg(unix)]
-fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(buf, offset)
 }
 
 #[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(
+    file: &std::fs::File,
+    buf: &mut [u8],
+    offset: u64,
+) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
 }
 
 #[cfg(windows)]
-fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+pub(crate) fn write_all_at(
+    file: &std::fs::File,
+    mut buf: &[u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = file.seek_write(buf, offset)?;
@@ -213,7 +299,11 @@ fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::i
 }
 
 #[cfg(windows)]
-fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at(
+    file: &std::fs::File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = file.seek_read(buf, offset)?;
@@ -255,6 +345,7 @@ fn build_headers(o: &OpenReq) -> anyhow::Result<HeaderMap> {
 fn catalog_request(req: OpenReq) -> OpenReq {
     OpenReq {
         url: req.url,
+        user_agent: MEDIA_UA.to_owned(),
         ..OpenReq::default()
     }
 }
@@ -288,6 +379,17 @@ fn parse_content_range_total(header_val: Option<&HeaderValue>) -> Option<u64> {
         return None;
     }
     total.parse::<u64>().ok()
+}
+
+fn is_json_response(headers: &HeaderMap) -> bool {
+    let mime = headers
+        .get(H::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    mime == "application/json" || mime.ends_with("+json")
 }
 
 fn is_html_response(headers: &HeaderMap) -> bool {
@@ -590,6 +692,12 @@ async fn fetch_chunk(
         "expected HTTP 206, got {}",
         resp.status()
     );
+    if let Some(cache) = &s.cache {
+        anyhow::ensure!(
+            crate::media_cache::validator(resp.headers()).as_ref() == Some(&cache.validator),
+            "media version changed"
+        );
+    }
     let data = resp.bytes().await?;
     anyhow::ensure!(data.len() as u64 == expected, "short chunk");
     Ok(data)
@@ -642,7 +750,15 @@ async fn worker(http: reqwest::Client, s: Arc<Session>) {
             match fetch_chunk(&http, &s, lo, hi).await {
                 Ok(data) => {
                     let file = s.file.clone();
-                    match tokio::task::spawn_blocking(move || write_all_at(&file, &data, lo)).await
+                    let cache = s.cache.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        write_all_at(&file, &data, lo)?;
+                        if let Some(cache) = cache {
+                            cache.commit(i, &data)?;
+                        }
+                        std::io::Result::Ok(())
+                    })
+                    .await
                     {
                         Ok(Ok(())) => {
                             ok = true;
@@ -904,13 +1020,107 @@ async fn media_get(
     rb.body(Body::from_stream(st)).unwrap()
 }
 
+fn try_encodings<T>(
+    urls: impl Iterator<Item = String>,
+    mut open: impl FnMut(String) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    for url in urls.take(crate::sources::MAX_ENCODINGS) {
+        if let Ok(media) = open(url) {
+            return Ok(media);
+        }
+    }
+    anyhow::bail!("No working HTTPS source for this video. Authentication and media redirects are unsupported.")
+}
+
+fn preview_origin(value: &str) -> Option<String> {
+    let url = reqwest::Url::parse(value).ok()?;
+    let origin = url.origin().ascii_serialization();
+    (matches!(url.scheme(), "http" | "https") && value.trim_end_matches('/') == origin)
+        .then_some(origin)
+}
+
+fn thumb_input(cmd: &mut Command, source: &str, file: bool, origin: Option<&str>) -> Option<()> {
+    if file {
+        cmd.args(["-protocol_whitelist", "file", "-i", source]);
+    } else {
+        let url = reqwest::Url::parse(source).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        // Restrict nested manifest requests too. Never allow a remote playlist
+        // to read files, pipes or concatenated local inputs.
+        cmd.args(["-protocol_whitelist", "http,https,tcp,tls,crypto"]);
+        if let Some(origin) = origin {
+            cmd.args([
+                "-user_agent",
+                BROWSER_UA,
+                "-headers",
+                &format!("Origin: {origin}\r\nReferer: {origin}/\r\n"),
+            ]);
+        }
+        cmd.args(["-i", url.as_str()]);
+    }
+    Some(())
+}
+
+async fn run_thumb(cmd: &mut Command) -> Option<Bytes> {
+    use tokio::io::AsyncReadExt;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut jpeg = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(crate::previews::MAX_JPEG as u64 + 1)
+        .read_to_end(&mut jpeg)
+        .await
+        .ok()?;
+    if jpeg.is_empty()
+        || jpeg.len() > crate::previews::MAX_JPEG
+        || !child.wait().await.ok()?.success()
+    {
+        return None;
+    }
+    Some(Bytes::from(jpeg))
+}
+
+fn cache_thumb(cache: &mut HashMap<u64, Bytes>, key: u64, jpeg: Bytes) {
+    if cache.len() >= 64 || cache.values().map(Bytes::len).sum::<usize>() + jpeg.len() > 8 << 20 {
+        cache.clear();
+    }
+    cache.insert(key, jpeg);
+}
+
+pub enum Opened {
+    Media(SessionMeta),
+    Page(crate::sources::Catalog),
+}
+
 impl Engine {
     pub fn start() -> anyhow::Result<Arc<Self>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
 
+        #[cfg(not(test))]
         let dir = std::env::temp_dir().join("streamd");
+        // Startup purges partial files; never touch an active app's cache from tests.
+        #[cfg(test)]
+        let dir = std::env::temp_dir().join(format!(
+            "streamd-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir)?;
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
@@ -938,7 +1148,15 @@ impl Engine {
             anyhow::Ok(port)
         })?;
 
+        #[cfg(not(test))]
+        let cache_dir = crate::library_state_path().with_file_name("media-cache");
+        #[cfg(test)]
+        let cache_dir = dir.join("media-cache");
         Ok(Arc::new(Self {
+            cache_dir,
+            downloader: std::sync::Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+
             rt,
             port,
             http,
@@ -949,21 +1167,110 @@ impl Engine {
         }))
     }
 
-    pub fn open(&self, req: OpenReq) -> anyhow::Result<SessionMeta> {
-        self.open_impl(req, false)
+    pub fn resolve(&self, req: OpenReq, catalog: bool) -> anyhow::Result<Opened> {
+        let result = if catalog {
+            self.open_catalog_media(req, None).map(Opened::Media)?
+        } else {
+            self.open_impl(req, false, None)?
+        };
+        match result {
+            Opened::Page(page) if page.entries.len() == 1 => {
+                self.open_first(page).map(Opened::Media)
+            }
+            other => Ok(other),
+        }
     }
 
-    /// Opens catalog media without caller credentials or seed files.
+    fn open_first(&self, page: crate::sources::Catalog) -> anyhow::Result<SessionMeta> {
+        let first = page
+            .entries
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("No media found"))?;
+        let req = OpenReq {
+            url: first.url,
+            alternatives: first.alternatives,
+            ..Default::default()
+        };
+        let origin = page.player.as_ref().map(|p| p.origin.as_str());
+        let mut meta = self.open_catalog_media(req, origin)?;
+        if let Some(player) = page.player {
+            meta.name = if first.name == "Video 1" {
+                page.name
+            } else {
+                first.name
+            };
+
+            meta.page_origin = Some(player.origin);
+            meta.previews = player
+                .thumbnail
+                .map(|url| Arc::new(crate::previews::Track::new(url)));
+        }
+        Ok(meta)
+    }
+
+    /// Archive-style hosts answer a download link with a redirect to the server that holds the
+    /// file. Follow at most three, each to a public HTTPS address that is checked again (DNS
+    /// pinned) before it is contacted, and hand the final address to the normal opening code.
+    fn follow_catalog_redirects(&self, url: &str) -> anyhow::Result<String> {
+        let mut cur = url.to_string();
+        for _ in 0..4 {
+            let client = crate::sources::media_client(&cur)?;
+            let target = cur.clone();
+            let resp = self.rt.block_on(async move {
+                client.get(&target).header("Range", "bytes=0-0").send().await
+            })?;
+            if !resp.status().is_redirection() {
+                return Ok(cur);
+            }
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow::anyhow!("Redirect without a destination"))?;
+            let next = reqwest::Url::parse(&cur)?.join(location)?;
+            if next.scheme() != "https" {
+                anyhow::bail!("Redirect to a non-HTTPS address was refused");
+            }
+            cur = next.to_string();
+        }
+        anyhow::bail!("Too many redirects")
+    }
+
+    fn open_catalog_media(
+        &self,
+        req: OpenReq,
+        origin: Option<&str>,
+    ) -> anyhow::Result<SessionMeta> {
+        let urls = std::iter::once(req.url).chain(req.alternatives);
+        try_encodings(urls, |url| {
+            let url = self.follow_catalog_redirects(&url)?;
+            match self.open_impl(
+                OpenReq {
+                    url,
+                    ..Default::default()
+                },
+                true,
+                origin,
+            )? {
+                Opened::Media(meta) => Ok(meta),
+                Opened::Page(_) => anyhow::bail!("Expected a direct media link"),
+            }
+        })
+    }
+
+    /// Catalog mode opens media without caller credentials or seed files.
     /// V1 supports HTTPS only, with no authentication, proxies, or media redirects.
     /// Engine HTTP fetches are pinned to validated public DNS addresses. This is
     /// not a network sandbox: libmpv's nested manifest/segment requests bypass
     /// this policy and may resolve again or follow redirects.
     /// Callers must sanitize errors (including later worker errors) before display.
-    pub fn open_catalog(&self, req: OpenReq) -> anyhow::Result<SessionMeta> {
-        self.open_impl(req, true)
-    }
-
-    fn open_impl(&self, req: OpenReq, catalog: bool) -> anyhow::Result<SessionMeta> {
+    fn open_impl(
+        &self,
+        req: OpenReq,
+        catalog: bool,
+        page_origin: Option<&str>,
+    ) -> anyhow::Result<Opened> {
         let (req, http) = if catalog {
             let http = crate::sources::media_client(&req.url)?;
             (catalog_request(req), http)
@@ -973,12 +1280,16 @@ impl Engine {
         let dir = self.dir.clone();
         let port = self.port;
         let sess_map = self.sess.clone();
-        let ytdl_map = self.ytdl.clone();
-
-        self.rt.block_on(async move {
+        let mut extracted = None;
+        let result = self.rt.block_on(async {
             let url = req.url.trim().to_string();
             let custom_ua = catalog || !req.user_agent.trim().is_empty();
-            let init_headers = build_headers(&req)?;
+            let mut init_headers = build_headers(&req)?;
+            // Only the validated public origin, never the page path, query or cookies.
+            if let Some(origin) = page_origin {
+                init_headers.insert(H::ORIGIN, HeaderValue::from_str(origin)?);
+                init_headers.insert(H::REFERER, HeaderValue::from_str(&format!("{origin}/"))?);
+            }
             let (resp, active_headers) = probe_url(&http, &url, &init_headers, custom_ua).await?;
 
             let status = resp.status();
@@ -1011,15 +1322,56 @@ impl Engine {
                 status == StatusCode::PARTIAL_CONTENT || status == StatusCode::OK,
                 "Server returned HTTP {status}"
             );
-            if is_html_response(resp.headers()) {
-                // Pass web video pages (YouTube, Vimeo, Twitch, etc.) directly to libmpv's built-in yt-dlp!
-                let lower = url.to_ascii_lowercase();
-                if lower.contains("youtube.com/")
-                    || lower.contains("youtu.be/")
-                    || lower.contains("vimeo.com/")
-                    || lower.contains("twitch.tv/")
-                    || lower.contains("dailymotion.com/")
-                {
+            let json = is_json_response(resp.headers());
+            if json && catalog {
+                anyhow::bail!("Expected media, not another JSON document");
+            }
+            if is_html_response(resp.headers()) || json {
+                let host = resp.url().host_str().unwrap_or_default();
+                let known_host = ["youtube.com", "youtu.be", "vimeo.com", "twitch.tv", "dailymotion.com"]
+                    .iter().any(|name| host == *name || host.ends_with(&format!(".{name}")));
+
+                if !known_host || json {
+                    let mut page = if status == StatusCode::PARTIAL_CONTENT {
+                        let mut headers = active_headers.clone();
+                        headers.remove(H::RANGE);
+                        http.get(&url)
+                            .headers(headers)
+                            .timeout(Duration::from_secs(12))
+                            .send().await?.error_for_status()?
+                    } else {
+                        resp
+                    };
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = page.chunk().await? {
+                        if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
+                            anyhow::bail!("Page exceeds the 2 MiB discovery limit");
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    if json {
+                        let mut videos = crate::sources::player_json(&text, page.url())?;
+                        videos.source_url = url;
+                        return Ok(Opened::Page(videos));
+                    }
+
+                    if let Ok(mut videos) = crate::sources::discover(&text, page.url().as_str()).await {
+                        if !videos.entries.is_empty() {
+                            videos.source_url = url.clone();
+                            return Ok(Opened::Page(videos));
+                        }
+                    }
+                }
+                let source = if known_host {
+                    Some(Extraction::Player)
+                } else {
+                    extract_page(&url).await
+                };
+                if let Some(source) = source {
+                    if let Extraction::Direct(link) = source {
+                        extracted = Some(link);
+                    }
                     let id = format!(
                         "ytdl_{:x}",
                         std::time::SystemTime::now()
@@ -1032,24 +1384,27 @@ impl Engine {
                         resolved: false,
                         thumb_cache: HashMap::new(),
                     }));
-                    ytdl_map.lock().await.insert(id.clone(), entry.clone());
-                    // Pre-resolve a lightweight direct HTTP preview stream in the background
-                    // so seekbar thumbnail previews work immediately on hover!
-                    let bg_url = url.clone();
-                    tokio::spawn(async move {
-                        let resolved = resolve_ytdl_preview_url(&bg_url).await;
-                        let mut st = entry.lock().await;
-                        st.stream_url = resolved;
-                        st.resolved = true;
-                    });
-                    return Ok(SessionMeta {
+                    self.ytdl.lock().await.insert(id.clone(), entry.clone());
+                    if extracted.is_none() {
+                        let bg_url = url.clone();
+                        tokio::spawn(async move {
+                            let resolved = resolve_ytdl_preview_url(&bg_url).await;
+                            let mut st = entry.lock().await;
+                            st.stream_url = resolved;
+                            st.resolved = true;
+                        });
+                    }
+                    return Ok(Opened::Media(SessionMeta {
                         id,
                         name: url.clone(),
                         media_url: url,
+                        page_origin: None,
+                        previews: None,
                         is_local: false,
-                    });
+                    }));
                 }
-                anyhow::bail!("URL returned an HTML webpage instead of a direct video file.");
+
+                anyhow::bail!("No playable source found. For unsupported pages, paste a direct video, HLS (.m3u8) or DASH (.mpd) link.");
             }
 
             let cd_name = parse_content_disposition_filename(resp.headers());
@@ -1057,7 +1412,7 @@ impl Engine {
             if http_manifest_kind(&url, &resolved_url, resp.headers()).is_some() {
                 // Let libmpv resolve relative segments and reload live manifests at
                 // their real base URI, rather than serving a frozen cached file.
-                return Ok(SessionMeta {
+                return Ok(Opened::Media(SessionMeta {
                     id: format!(
                         "manifest_{:x}",
                         std::time::SystemTime::now()
@@ -1066,8 +1421,10 @@ impl Engine {
                     ),
                     name: cd_name.unwrap_or_else(|| url.clone()),
                     media_url: resolved_url,
+                    page_origin: None,
+                    previews: None,
                     is_local: false,
-                });
+                }));
             }
             let range_ok = status == StatusCode::PARTIAL_CONTENT;
 
@@ -1108,25 +1465,23 @@ impl Engine {
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_nanos()
             );
-            let path = dir.join(format!("{id}.part"));
-            let std_file = StdOpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)?;
-            if range_ok {
-                std_file.set_len(total_len)?;
-            }
-
-            let num_chunks = if range_ok {
-                total_len.div_ceil(CHUNK_BYTES) as usize
-            } else {
-                0
-            };
+            let num_chunks = if range_ok { total_len.div_ceil(CHUNK_BYTES) as usize } else { 0 };
             let mut chunks_vec = vec![0u8; num_chunks];
-            let mut done_chunks = 0usize;
-            let mut seeded_bytes = 0u64;
+            let cache = if range_ok && req.seed_file.is_none() {
+                crate::media_cache::validator(resp.headers()).and_then(|version| {
+                    crate::media_cache::Cache::open(&self.cache_dir, &url, &active_headers, version, total_len).ok().map(Arc::new)
+                })
+            } else { None };
+            let (path, std_file, mut seeded_bytes) = if let Some(cache) = &cache {
+                let bytes = cache.restore(total_len, &mut chunks_vec)?;
+                (cache.path.clone(), cache.data.clone(), bytes)
+            } else {
+                let path = dir.join(format!("{id}.part"));
+                let file = StdOpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+                if range_ok { file.set_len(total_len)?; }
+                (path, Arc::new(file), 0)
+            };
+            let mut done_chunks = chunks_vec.iter().filter(|&&state| state == 2).count();
 
             // If user provided a partial/cancelled download file (.part / .crdownload), seed complete chunks!
             if range_ok {
@@ -1174,7 +1529,10 @@ impl Engine {
                 ahead: AHEAD_BYTES,
                 bg_base,
                 path,
-                file: Arc::new(std_file),
+                file: std_file,
+                cache,
+                restored: seeded_bytes,
+                detached: AtomicBool::new(false),
                 state: Mutex::new(ChunkState {
                     chunks: chunks_vec,
                     urgent,
@@ -1216,13 +1574,30 @@ impl Engine {
                 percent_decode(raw_name)
             });
 
-            Ok(SessionMeta {
+            Ok(Opened::Media(SessionMeta {
                 id,
                 name,
                 media_url,
+                page_origin: None,
+                previews: None,
                 is_local: false,
-            })
-        })
+            }))
+        })?;
+        // DNS pinning creates its own runtime. Open the extracted file only after
+        // leaving block_on, retaining mpv as fallback for header-dependent sites.
+        if let (Some(url), Opened::Media(fallback)) = (extracted, &result) {
+            if let Ok(meta) = self.open_catalog_media(
+                OpenReq {
+                    url,
+                    ..Default::default()
+                },
+                None,
+            ) {
+                self.close(&fallback.id);
+                return Ok(Opened::Media(meta));
+            }
+        }
+        Ok(result)
     }
 
     pub fn open_local(&self, path: PathBuf) -> anyhow::Result<SessionMeta> {
@@ -1241,6 +1616,8 @@ impl Engine {
             ),
             name,
             media_url: path.to_string_lossy().into_owned(),
+            page_origin: None,
+            previews: None,
             is_local: true,
         })
     }
@@ -1418,7 +1795,7 @@ impl Engine {
             let downloaded = s.downloaded_bytes.load(Relaxed);
             let total = s.len.load(Relaxed);
             let elapsed = s.started_at.elapsed().as_secs_f64().max(0.1);
-            let speed_bps = (downloaded as f64 / elapsed) as u64;
+            let speed_bps = (downloaded.saturating_sub(s.restored) as f64 / elapsed) as u64;
             let percent = if total > 0 {
                 ((downloaded as f64 / total as f64) * 100.0).min(100.0) as f32
             } else if s.seq_eof.load(Relaxed) {
@@ -1456,32 +1833,36 @@ impl Engine {
         })
     }
 
-    /// Fast, immediately cancellable keyframe thumbnail extractor.
+    /// Return a timeline JPEG, preferring a discovered WebVTT track over decoding video.
     pub fn fetch_thumb(
         &self,
-        id: &str,
-        local_path: Option<&str>,
+        meta: &SessionMeta,
         bucket_sec: u64,
         scale_w: u32,
         gen_arc: &Arc<AtomicU64>,
         expected_gen: u64,
     ) -> Option<Bytes> {
-        let sess_map = self.sess.clone();
-        let ytdl_map = self.ytdl.clone();
-        let id = id.to_string();
-        let local_owned = local_path.map(str::to_string);
-        let gen_check = gen_arc.clone();
-
-        self.rt.block_on(async move {
-            if gen_check.load(Relaxed) != expected_gen {
-                return None;
-            }
-            let cache_key = (bucket_sec << 16) | (scale_w as u64);
+        let current = || gen_arc.load(Relaxed) == expected_gen && !self.shutting_down.load(Relaxed);
+        if !current()
+            || !(1..=crate::previews::MAX_EDGE).contains(&scale_w)
+            || bucket_sec > u64::MAX >> 16
+        {
+            return None;
+        }
+        let request = async {
+            let id = &meta.id;
+            let cache_key = (bucket_sec << 16) | u64::from(scale_w);
+            let origin = meta.page_origin.as_deref().and_then(preview_origin);
+            let manifest = id.starts_with("manifest_");
             let mut ytdl_entry_opt: Option<Arc<Mutex<YtdlPreview>>> = None;
-            let (input_src, sess_opt) = if let Some(lp) = local_owned {
-                (lp, None)
+            let (input_src, file, sess_opt) = if meta.is_local && meta.media_url.starts_with("sdvault://") {
+                (crate::cast_send::vault_loopback(&meta.media_url)?, false, None)
+            } else if meta.is_local {
+                (meta.media_url.clone(), true, None)
+            } else if manifest {
+                (meta.media_url.clone(), false, None)
             } else if id.starts_with("ytdl_") {
-                let entry = ytdl_map.lock().await.get(&id)?.clone();
+                let entry = self.ytdl.lock().await.get(id)?.clone();
                 let (hit, already_resolved, stream_url, page_url) = {
                     let st = entry.lock().await;
                     (
@@ -1506,9 +1887,9 @@ impl Engine {
                     return None;
                 };
                 ytdl_entry_opt = Some(entry);
-                (src, None)
+                (src, false, None)
             } else {
-                let s = sess_map.lock().await.get(&id)?.clone();
+                let s = self.sess.lock().await.get(id)?.clone();
                 if let Some(hit) = s.thumb_cache.lock().await.get(&cache_key).cloned() {
                     return Some(hit);
                 }
@@ -1523,15 +1904,26 @@ impl Engine {
                 } else {
                     s.bg_base.clone()
                 };
-                (src, Some(s))
+                (src, fully_cached, Some(s))
             };
 
             let _permit = self.thumb_sem.acquire().await.ok()?;
-            if gen_check.load(Relaxed) != expected_gen {
+            if !current() {
                 return None;
             }
+            if let Some(track) = &meta.previews {
+                if let Some(jpeg) = track
+                    .thumbnail(bucket_sec, scale_w, origin.as_deref())
+                    .await
+                {
+                    return Some(jpeg);
+                }
+                if !current() {
+                    return None;
+                }
+            }
             let qv = if scale_w >= 640 { "3" } else { "9" };
-            let (analyze, probe) = if ytdl_entry_opt.is_some() {
+            let (analyze, probe) = if manifest || ytdl_entry_opt.is_some() {
                 ("500000", "500000")
             } else {
                 ("150000", "250000")
@@ -1547,8 +1939,9 @@ impl Engine {
                 probe,
                 "-ss",
                 &bucket_sec.to_string(),
-                "-i",
-                &input_src,
+            ]);
+            thumb_input(&mut cmd, &input_src, file, origin.as_deref())?;
+            cmd.args([
                 "-an",
                 "-sn",
                 "-dn",
@@ -1557,38 +1950,34 @@ impl Engine {
                 "-q:v",
                 qv,
                 "-vf",
-                &format!("scale={scale_w}:-2"),
+                &format!(
+                    "scale={scale_w}:{}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                    crate::previews::MAX_EDGE
+                ),
                 "-f",
                 "mjpeg",
                 "pipe:1",
-            ])
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-
-            let cancel_fut = async {
-                loop {
+            ]);
+            let jpeg = tokio::time::timeout(Duration::from_secs(15), run_thumb(&mut cmd))
+                .await
+                .ok()??;
+            if let Some(s) = sess_opt {
+                cache_thumb(&mut *s.thumb_cache.lock().await, cache_key, jpeg.clone());
+            } else if let Some(y) = ytdl_entry_opt {
+                cache_thumb(&mut y.lock().await.thumb_cache, cache_key, jpeg.clone());
+            }
+            Some(jpeg)
+        };
+        self.rt.block_on(async {
+            let cancelled = async {
+                while current() {
                     tokio::time::sleep(Duration::from_millis(30)).await;
-                    if gen_check.load(Relaxed) != expected_gen {
-                        break;
-                    }
                 }
             };
-
-            let out = tokio::select! {
-                res = cmd.output() => res.ok()?,
-                _ = cancel_fut => return None,
-            };
-
-            if out.status.success() && !out.stdout.is_empty() {
-                let b = Bytes::from(out.stdout);
-                if let Some(s) = sess_opt {
-                    s.thumb_cache.lock().await.insert(cache_key, b.clone());
-                } else if let Some(y) = ytdl_entry_opt {
-                    y.lock().await.thumb_cache.insert(cache_key, b.clone());
-                }
-                Some(b)
-            } else {
-                None
+            tokio::select! {
+                biased;
+                _ = cancelled => None,
+                result = request => result.filter(|_| current()),
             }
         })
     }
@@ -1597,37 +1986,74 @@ impl Engine {
     /// directly to `dest` on disk while streaming progress `0.0..=1.0` over `progress_tx`.
     pub fn save_offline(
         self: &Arc<Self>,
-        sess_id: Option<String>,
+        session: Option<SessionMeta>,
         req: OpenReq,
+        catalog: bool,
         dest: PathBuf,
         progress_tx: std::sync::mpsc::Sender<Result<f32, String>>,
     ) {
+        // Claim the session before returning to the UI so Next/Back cannot cancel the export.
+        if let Some(meta) = &session {
+            if let Some(s) = self.sess.blocking_lock().get(&meta.id) {
+                s.download_all.store(true, Relaxed);
+            }
+        }
         let eng = self.clone();
         std::thread::spawn(move || {
-            let lower = req.url.trim().to_ascii_lowercase();
-            let is_ytdl = sess_id
-                .as_deref()
-                .map_or(false, |id| id.starts_with("ytdl_"))
-                || lower.contains("youtube.com/")
-                || lower.contains("youtu.be/")
-                || lower.contains("vimeo.com/")
-                || lower.contains("twitch.tv/")
-                || lower.contains("dailymotion.com/");
-
-            if is_ytdl {
+            let stage = crate::offline::staging_path(&dest, &req.url);
+            let owns_session = session.is_none();
+            let meta = match session {
+                Some(meta) => meta,
+                None => {
+                    let _ = progress_tx.send(Ok(0.01));
+                    match eng.resolve(req, catalog).and_then(|opened| match opened {
+                        Opened::Media(meta) => Ok(meta),
+                        Opened::Page(page) => eng.open_first(page),
+                    }) {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            let _ = progress_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    }
+                }
+            };
+            let target_id = meta.id;
+            if target_id.starts_with("ytdl_") || target_id.starts_with("manifest_") {
+                if owns_session {
+                    eng.close(&target_id);
+                }
                 let _ = progress_tx.send(Ok(0.01));
-                let dest_s = dest.to_string_lossy().into_owned();
-                let mut child = match std::process::Command::new("yt-dlp")
+                let dest_s = stage.to_string_lossy().replace('%', "%%");
+                let mut downloader = eng.downloader.lock().unwrap();
+                if eng.shutting_down.load(Relaxed) {
+                    return;
+                }
+                let mut command = std::process::Command::new("yt-dlp");
+                if let Some(origin) = &meta.page_origin {
+                    command.args([
+                        "--referer",
+                        &format!("{origin}/"),
+                        "--add-headers",
+                        &format!("Origin:{origin}"),
+                    ]);
+                }
+                let mut child = match command
                     .args([
+                        "--ignore-config",
+                        "--no-plugin-dirs",
                         "-f",
-                        "bestvideo[height<=2160]+bestaudio/best",
+                        if crate::offline::audio_only() { "bestaudio[ext=m4a]/bestaudio/best" } else { "bestvideo[height<=2160]+bestaudio/best" },
+                        "--continue",
+                        "--part",
                         "--merge-output-format",
                         "mp4",
                         "--no-playlist",
                         "--newline",
                         "-o",
                         &dest_s,
-                        req.url.trim(),
+                        "--",
+                        &meta.media_url,
                     ])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -1640,9 +2066,12 @@ impl Engine {
                         return;
                     }
                 };
-                if let Some(stdout) = child.stdout.take() {
+                let stdout = child.stdout.take();
+                *downloader = Some(child);
+                drop(downloader);
+                if let Some(stdout) = stdout {
                     use std::io::{BufRead, BufReader};
-                    for line in BufReader::new(stdout).lines().flatten() {
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                         if let Some(rest) = line.strip_prefix("[download]") {
                             if let Some(pct_tok) =
                                 rest.split_whitespace().find(|t| t.ends_with('%'))
@@ -1654,30 +2083,18 @@ impl Engine {
                         }
                     }
                 }
-                match child.wait() {
-                    Ok(st) if st.success() => {
-                        let _ = progress_tx.send(Ok(1.0));
-                    }
-                    _ => {
-                        let _ = progress_tx.send(Err("Offline save failed.".into()));
-                    }
-                }
+                let Some(mut child) = eng.downloader.lock().unwrap().take() else {
+                    return;
+                };
+                let result = match child.wait() {
+                    Ok(st) if st.success() => crate::offline::publish(&stage, &dest).map(|()| 1.0),
+                    _ => Err(
+                        "Offline save failed. Check yt-dlp, FFmpeg and source availability.".into(),
+                    ),
+                };
+                let _ = progress_tx.send(result);
                 return;
             }
-
-            // Direct HTTP link: reuse active 32-connection session if open, or spin up a temp one!
-            let (target_id, owns_session) = if let Some(id) = sess_id {
-                (id, false)
-            } else {
-                let _ = progress_tx.send(Ok(0.01));
-                match eng.open(req) {
-                    Ok(meta) => (meta.id, true),
-                    Err(e) => {
-                        let _ = progress_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                }
-            };
 
             let res: Result<(), String> = eng.rt.block_on(async {
                 let s = eng
@@ -1722,15 +2139,25 @@ impl Engine {
                     }
                     tokio::time::sleep(Duration::from_millis(140)).await;
                 }
-                tokio::fs::copy(&s.path, &dest)
+                let size = tokio::fs::copy(&s.path, &stage)
                     .await
                     .map_err(|e| format!("Could not write file: {e}"))?;
-                Ok(())
+                if size != s.len.load(Relaxed) {
+                    return Err("Incomplete offline file".into());
+                }
+                crate::offline::publish(&stage, &dest)
             });
 
-            if owns_session {
-                eng.close(&target_id);
+            let mut sessions = eng.sess.blocking_lock();
+            if let Some(s) = sessions.get(&target_id) {
+                s.download_all.store(false, Relaxed);
+                if owns_session || s.detached.load(Relaxed) {
+                    if let Some(s) = sessions.remove(&target_id) {
+                        s.stop();
+                    }
+                }
             }
+            drop(sessions);
             match res {
                 Ok(()) => {
                     let _ = progress_tx.send(Ok(1.0));
@@ -1748,16 +2175,26 @@ impl Engine {
         let id = id.to_string();
         self.rt.block_on(async move {
             ytdl_map.lock().await.remove(&id);
-            if let Some(s) = sess_map.lock().await.remove(&id) {
-                s.dead.store(true, Relaxed);
-                s.work_notify.notify_waiters();
-                s.ready_notify.notify_waiters();
-                tokio::fs::remove_file(&s.path).await.ok();
+            let mut sessions = sess_map.lock().await;
+            if let Some(s) = sessions.get(&id) {
+                if s.download_all.load(Relaxed) {
+                    s.detached.store(true, Relaxed);
+                    return;
+                }
+            }
+            if let Some(s) = sessions.remove(&id) {
+                s.stop();
             }
         });
     }
 
     pub fn close_all(&self) {
+        self.shutting_down.store(true, Relaxed);
+
+        if let Some(mut child) = self.downloader.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let sess_map = self.sess.clone();
         let ytdl_map = self.ytdl.clone();
         let dir = self.dir.clone();
@@ -1765,10 +2202,7 @@ impl Engine {
             ytdl_map.lock().await.clear();
             let items: Vec<Arc<Session>> = sess_map.lock().await.drain().map(|(_, v)| v).collect();
             for s in items {
-                s.dead.store(true, Relaxed);
-                s.work_notify.notify_waiters();
-                s.ready_notify.notify_waiters();
-                tokio::fs::remove_file(&s.path).await.ok();
+                s.stop();
             }
             // Sweep any downloaded temp subtitles too
             if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
@@ -1785,6 +2219,173 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires ffmpeg with MPEG-2 video and HLS support"]
+    fn manifest_preview_decodes_with_required_headers() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new("ffmpeg")
+            .current_dir(dir.path())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=25",
+                "-t",
+                "8",
+                "-c:v",
+                "mpeg2video",
+                "-g",
+                "25",
+                "-f",
+                "hls",
+                "-hls_time",
+                "2",
+                "-hls_list_size",
+                "0",
+                "sample.m3u8",
+            ])
+            .status()?;
+        anyhow::ensure!(status.success(), "could not generate HLS fixture");
+        let engine = Engine::start()?;
+        let root = dir.path().to_owned();
+        let source = engine.rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let source = format!("http://{}/sample.m3u8", listener.local_addr()?);
+            let route = get(
+                move |axum::extract::Path(name): axum::extract::Path<String>,
+                      headers: HeaderMap| async move {
+                    if headers.get(H::ORIGIN).and_then(|v| v.to_str().ok())
+                        != Some("https://player.invalid")
+                        || headers.get(H::REFERER).and_then(|v| v.to_str().ok())
+                            != Some("https://player.invalid/")
+                    {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    if !matches!(
+                        name.as_str(),
+                        "sample.m3u8" | "sample0.ts" | "sample1.ts" | "sample2.ts" | "sample3.ts"
+                    ) {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    std::fs::read(root.join(name)).unwrap().into_response()
+                },
+            );
+            tokio::spawn(async move {
+                axum::serve(listener, Router::new().route("/{name}", route))
+                    .await
+                    .unwrap();
+            });
+            anyhow::Ok(source)
+        })?;
+        let meta = SessionMeta {
+            id: "manifest_fixture".into(),
+            name: "Sample".into(),
+            media_url: source,
+            page_origin: Some("https://player.invalid".into()),
+            previews: None,
+            is_local: false,
+        };
+        let generation = Arc::new(AtomicU64::new(2));
+        assert!(engine.fetch_thumb(&meta, 5, 260, &generation, 1).is_none());
+        let jpeg = engine
+            .fetch_thumb(&meta, 5, 260, &generation, 2)
+            .expect("missing HLS preview");
+        let image = image::load_from_memory(&jpeg)?;
+        assert_eq!(image.width(), 260);
+        assert!(image.height().abs_diff(146) <= 2);
+        engine.close_all();
+        std::fs::remove_dir_all(&engine.dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_thumb_uses_input_headers_and_network_protocols_only() {
+        let mut cmd = Command::new("ffmpeg");
+        let source = "https://cdn.example.org/live.m3u8?token=1";
+        let origin = preview_origin("https://player.example.org/").unwrap();
+        thumb_input(&mut cmd, source, false, Some(&origin)).unwrap();
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-protocol_whitelist", "http,https,tcp,tls,crypto"]));
+        assert!(args.ends_with(&[
+            "-headers",
+            "Origin: https://player.example.org\r\nReferer: https://player.example.org/\r\n",
+            "-i",
+            source,
+        ]));
+        let mut direct = Command::new("ffmpeg");
+        thumb_input(&mut direct, "http://cdn.example.org/a.mpd", false, None).unwrap();
+        assert!(!direct.as_std().get_args().any(|arg| arg == "-headers"));
+    }
+
+    #[test]
+    fn remote_thumb_rejects_local_inputs_and_header_injection() {
+        for source in [
+            "file:///tmp/video",
+            "pipe:0",
+            "concat:a|b",
+            "crypto:file:x",
+            "/tmp/video",
+        ] {
+            assert!(thumb_input(&mut Command::new("ffmpeg"), source, false, None).is_none());
+        }
+        for origin in [
+            "https://example.org\r\nCookie: x",
+            "https://user@example.org",
+            "file:///tmp",
+        ] {
+            assert!(preview_origin(origin).is_none());
+        }
+    }
+
+    #[test]
+    fn only_complete_files_go_to_chunk_engine() {
+        let file = serde_json::json!({
+            "url": "https://media.example.com/episode.mp4", "protocol": "https",
+            "acodec": "aac", "vcodec": "avc1"
+        });
+        assert_eq!(
+            classify_extraction(&file),
+            Extraction::Direct("https://media.example.com/episode.mp4".into())
+        );
+        for (key, value) in [
+            ("entries", serde_json::json!([])),
+            ("requested_formats", serde_json::json!([])),
+            ("is_live", true.into()),
+            ("acodec", "none".into()),
+            ("protocol", "m3u8_native".into()),
+        ] {
+            let mut other = file.clone();
+            other[key] = value;
+            assert_eq!(classify_extraction(&other), Extraction::Player);
+        }
+    }
+
+    #[test]
+    fn retry_only_alternate_encodings_until_success() {
+        let mut attempts = vec![];
+        let chosen = try_encodings(
+            ["broken", "working", "unused"]
+                .into_iter()
+                .map(str::to_owned),
+            |url| {
+                attempts.push(url.clone());
+                anyhow::ensure!(url != "broken", "probe failed");
+                Ok(url)
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen, "working");
+        assert_eq!(attempts, ["broken", "working"]);
+    }
+
+    #[test]
     fn test_catalog_request_discards_caller_options() {
         let req = catalog_request(OpenReq {
             url: "https://example.com/live.m3u8".into(),
@@ -1792,14 +2393,15 @@ mod tests {
             cookie: "session=secret".into(),
             user_agent: "custom-agent".into(),
             seed_file: Some(PathBuf::from("private.part")),
+            ..Default::default()
         });
         assert_eq!(req.url, "https://example.com/live.m3u8");
         assert!(req.referer.is_empty());
         assert!(req.cookie.is_empty());
-        assert!(req.user_agent.is_empty());
+        assert_eq!(req.user_agent, MEDIA_UA);
         assert!(req.seed_file.is_none());
         let headers = build_headers(&req).unwrap();
-        assert_eq!(headers[H::USER_AGENT], BROWSER_UA);
+        assert_eq!(headers[H::USER_AGENT], MEDIA_UA);
         assert!(!headers.contains_key(H::REFERER));
         assert!(!headers.contains_key(H::COOKIE));
     }
@@ -1975,6 +2577,230 @@ mod tests {
             Some("abcdefghijk".into())
         );
         assert_eq!(extract_youtube_id("https://example.com/video.mp4"), None);
+    }
+
+    fn export_and_close(
+        engine: &Arc<Engine>,
+        url: &str,
+        dest: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let req = OpenReq {
+            url: url.into(),
+            ..Default::default()
+        };
+        let Opened::Media(meta) = engine.resolve(req.clone(), false)? else {
+            anyhow::bail!("Expected one video")
+        };
+        let id = meta.id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.save_offline(Some(meta), req, false, dest.into(), tx);
+        engine.close(&id);
+        loop {
+            let progress = rx
+                .recv_timeout(Duration::from_secs(40))?
+                .map_err(anyhow::Error::msg)?;
+            if progress == 1.0 {
+                break;
+            }
+        }
+        assert!(engine.open_local(dest.into())?.is_local);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_stream_recovers_only_completed_ranges() -> anyhow::Result<()> {
+        const LEN: u64 = CHUNK_BYTES * 2 + 17;
+        let server = tokio::runtime::Runtime::new()?;
+        let second_run = Arc::new(AtomicBool::new(false));
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resumed = second_run.clone();
+        let log = requested.clone();
+        let url = server.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/video.mp4", listener.local_addr()?);
+            let route = get(move |headers: HeaderMap| {
+                let resumed = resumed.load(Relaxed);
+                let log = log.clone();
+                async move {
+                    let (lo, hi) = parse_range(headers[H::RANGE].to_str().unwrap(), LEN).unwrap();
+                    if !resumed && lo == CHUNK_BYTES {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if resumed && hi != 1023 {
+                        log.lock().unwrap().push(lo);
+                    }
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(H::ETAG, "\"sample-v1\"")
+                        .header(H::CONTENT_RANGE, format!("bytes {lo}-{hi}/{LEN}"))
+                        .body(Body::from(vec![
+                            (lo / CHUNK_BYTES) as u8 + 1;
+                            (hi - lo + 1) as usize
+                        ]))
+                        .unwrap()
+                }
+            });
+            tokio::spawn(async move {
+                axum::serve(listener, Router::new().route("/video.mp4", route))
+                    .await
+                    .unwrap()
+            });
+            anyhow::Ok(url)
+        })?;
+        let engine = Engine::start()?;
+        let root = engine.dir.clone();
+        let cache_dir = engine.cache_dir.clone();
+        let Opened::Media(meta) = engine.resolve(
+            OpenReq {
+                url: url.clone(),
+                ..Default::default()
+            },
+            false,
+        )?
+        else {
+            unreachable!()
+        };
+        let start = Instant::now();
+        while engine.status(&meta.id).unwrap().percent < 49.0 {
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "first range not received"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let session = engine.sess.blocking_lock()[&meta.id].clone();
+        while session.state.blocking_lock().done_chunks < 2 {
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "tail not received"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(session);
+        engine.close_all();
+        drop(engine);
+        second_run.store(true, Relaxed);
+        let mut restarted = Engine::start()?;
+        Arc::get_mut(&mut restarted).unwrap().cache_dir = cache_dir;
+        let dest = root.join("finished.mp4");
+        export_and_close(&restarted, &url, &dest)?;
+        assert_eq!(*requested.lock().unwrap(), [CHUNK_BYTES]);
+        let output = std::fs::read(dest)?;
+        assert_eq!(output.len() as u64, LEN);
+        for (i, chunk) in output.chunks(CHUNK_BYTES as usize).enumerate() {
+            assert!(chunk.iter().all(|&b| b == i as u8 + 1));
+        }
+        let temp = restarted.dir.clone();
+        restarted.close_all();
+        drop(restarted);
+        std::fs::remove_dir_all(temp)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "live MDN download and restart"]
+    fn live_offline_restart() -> anyhow::Result<()> {
+        let url = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4";
+        let engine = Engine::start()?;
+        let root = engine.dir.clone();
+        let dest = root.join("downloads/flower.mp4");
+        std::fs::create_dir_all(dest.parent().unwrap())?;
+        export_and_close(&engine, url, &dest)?;
+        let size = dest.metadata()?.len();
+        let cache_dir = engine.cache_dir.clone();
+        engine.close_all();
+        drop(engine);
+        let mut restarted = Engine::start()?;
+        Arc::get_mut(&mut restarted).unwrap().cache_dir = cache_dir;
+        let Opened::Media(meta) = restarted.resolve(
+            OpenReq {
+                url: url.into(),
+                ..Default::default()
+            },
+            false,
+        )?
+        else {
+            anyhow::bail!("Expected one video")
+        };
+        let session = restarted.sess.blocking_lock()[&meta.id].clone();
+        assert_eq!(session.restored, size);
+        assert_eq!(std::fs::read(&dest)?, std::fs::read(&session.path)?);
+        drop(session);
+        restarted.close_all();
+        drop(restarted);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "live short YouTube save; requires yt-dlp and ffprobe"]
+    fn live_youtube_offline() -> anyhow::Result<()> {
+        let engine = Engine::start()?;
+        let dest = engine.dir.join("downloads/movie.mp4");
+        std::fs::create_dir_all(dest.parent().unwrap())?;
+        export_and_close(
+            &engine,
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            &dest,
+        )?;
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_type"])
+            .arg(&dest)
+            .output()?;
+        let tracks = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && tracks.contains("video") && tracks.contains("audio"));
+        engine.close_all();
+        std::fs::remove_dir_all(&engine.dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses MDN's public sample video"]
+    fn live_alternate_source_through_chunk_server() -> anyhow::Result<()> {
+        let engine = Engine::start()?;
+        let page = crate::sources::parse_catalog(
+            r#"<video><source src="https://interactive-examples.mdn.mozilla.net/media/cc0-videos/missing-streamd-sample.mp4"><source src="https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"></video>"#,
+            "https://interactive-examples.mdn.mozilla.net/",
+        )?;
+        let meta = engine.open_first(page)?;
+        verify_mp4_range(&engine, meta)
+    }
+
+    #[test]
+    #[ignore = "uses the public W3C media events page and video CDN"]
+    fn live_page_to_chunk_server() -> anyhow::Result<()> {
+        let engine = Engine::start()?;
+        let req = OpenReq {
+            url: "https://www.w3.org/2010/05/video/mediaevents.html".into(),
+            ..Default::default()
+        };
+        let Opened::Media(meta) = engine.resolve(req, false)? else {
+            anyhow::bail!("Single video should open directly");
+        };
+        verify_mp4_range(&engine, meta)
+    }
+
+    fn verify_mp4_range(engine: &Engine, meta: SessionMeta) -> anyhow::Result<()> {
+        assert!(meta.media_url.starts_with("http://127.0.0.1:"));
+        let bytes = engine.rt.block_on(async {
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()?
+                .get(&meta.media_url)
+                .header(H::RANGE, "bytes=0-31")
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            response.bytes().await
+        });
+        engine.close(&meta.id);
+        std::fs::remove_dir_all(&engine.dir).ok();
+        let bytes = bytes?;
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(&bytes[4..8], b"ftyp");
+        Ok(())
     }
 
     #[test]

@@ -50,6 +50,7 @@ type FnSetProperty = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mu
 type FnGetProperty = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
 type FnGetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
 type FnFree = unsafe extern "C" fn(*mut c_void);
+type FnStreamCbAddRo = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_char, *mut StreamCbInfo) -> c_int) -> c_int;
 type FnWaitEvent = unsafe extern "C" fn(*mut c_void, c_double) -> *mut c_void;
 type FnRenderContextCreate =
     unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut MpvRenderParam) -> c_int;
@@ -152,6 +153,7 @@ struct MpvApi {
     get_property: FnGetProperty,
     get_property_string: FnGetPropertyString,
     free: FnFree,
+    stream_cb_add_ro: Option<FnStreamCbAddRo>,
     wait_event: FnWaitEvent,
     render_context_create: FnRenderContextCreate,
     render_context_set_update_callback: FnRenderContextSetUpdateCallback,
@@ -254,6 +256,7 @@ impl MpvApi {
             let get_property_string: FnGetPropertyString =
                 std::mem::transmute(get(b"mpv_get_property_string\0")?);
             let free: FnFree = std::mem::transmute(get(b"mpv_free\0")?);
+            let stream_cb_add_ro: Option<FnStreamCbAddRo> = get(b"mpv_stream_cb_add_ro\0").ok().map(|p| std::mem::transmute(p));
             let wait_event: FnWaitEvent = std::mem::transmute(get(b"mpv_wait_event\0")?);
             let render_context_create: FnRenderContextCreate =
                 std::mem::transmute(get(b"mpv_render_context_create\0")?);
@@ -276,6 +279,7 @@ impl MpvApi {
                 get_property,
                 get_property_string,
                 free,
+                stream_cb_add_ro,
                 wait_event,
                 render_context_create,
                 render_context_set_update_callback,
@@ -289,6 +293,72 @@ impl MpvApi {
 struct RepaintCtx {
     egui_ctx: eframe::egui::Context,
     has_frame: AtomicBool,
+}
+
+#[repr(C)]
+struct StreamCbInfo {
+    cookie: *mut c_void,
+    read_fn: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64>,
+    seek_fn: Option<unsafe extern "C" fn(*mut c_void, i64) -> i64>,
+    size_fn: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
+    close_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+    cancel_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+struct VaultCookie {
+    reader: Arc<crate::vault_store::Reader>,
+    pos: Mutex<u64>,
+}
+
+const MPV_ERROR_LOADING_FAILED: c_int = -13;
+
+unsafe extern "C" fn vault_open(_user: *mut c_void, uri: *mut c_char, info: *mut StreamCbInfo) -> c_int {
+    if uri.is_null() || info.is_null() {
+        return MPV_ERROR_LOADING_FAILED;
+    }
+    let Ok(uri) = CStr::from_ptr(uri).to_str() else { return MPV_ERROR_LOADING_FAILED };
+    let Some(reader) = crate::vault_store::stream_for(uri) else { return MPV_ERROR_LOADING_FAILED };
+    let cookie = Box::into_raw(Box::new(VaultCookie { reader, pos: Mutex::new(0) }));
+    *info = StreamCbInfo {
+        cookie: cookie as *mut c_void,
+        read_fn: Some(vault_read),
+        seek_fn: Some(vault_seek),
+        size_fn: Some(vault_size),
+        close_fn: Some(vault_close),
+        cancel_fn: None,
+    };
+    0
+}
+
+unsafe extern "C" fn vault_read(cookie: *mut c_void, buf: *mut c_char, n: u64) -> i64 {
+    let c = &*(cookie as *const VaultCookie);
+    let out = std::slice::from_raw_parts_mut(buf as *mut u8, n as usize);
+    let mut pos = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.reader.read_at(*pos, out)));
+    match read {
+        Ok(Ok(got)) => {
+            *pos += got as u64;
+            got as i64
+        }
+        _ => -1,
+    }
+}
+
+unsafe extern "C" fn vault_seek(cookie: *mut c_void, offset: i64) -> i64 {
+    let c = &*(cookie as *const VaultCookie);
+    if offset < 0 {
+        return -1;
+    }
+    *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = offset as u64;
+    offset
+}
+
+unsafe extern "C" fn vault_size(cookie: *mut c_void) -> i64 {
+    (*(cookie as *const VaultCookie)).reader.len() as i64
+}
+
+unsafe extern "C" fn vault_close(cookie: *mut c_void) {
+    drop(Box::from_raw(cookie as *mut VaultCookie));
 }
 
 unsafe extern "C" fn mpv_update_cb(ctx: *mut c_void) {
@@ -366,7 +436,7 @@ impl MpvPlayer {
         set_opt("ytdl-format", "bestvideo[height<=2160]+bestaudio/best");
         set_opt(
             "ytdl-raw-options",
-            "write-subs=,write-auto-subs=,sub-langs=^(en|es|fr|de|hi|ja|ko|pt|ar|zh),sub-format=vtt/srt/best",
+            "ignore-config=,no-plugin-dirs=,write-subs=,write-auto-subs=,sub-langs=^(en|es|fr|de|hi|ja|ko|pt|ar|zh),sub-format=vtt/srt/best",
         );
         set_opt("sub-auto", "fuzzy");
         set_opt("slang", "en,eng,en-US,en-GB");
@@ -392,6 +462,10 @@ impl MpvPlayer {
         if rc < 0 {
             unsafe { (api.terminate_destroy)(handle) };
             anyhow::bail!("mpv_initialize failed (code {rc})");
+        }
+        // Locked-folder videos are read from memory through this protocol, never from a file.
+        if let Some(add) = api.stream_cb_add_ro {
+            unsafe { add(handle, b"sdvault\0".as_ptr() as *const c_char, ptr::null_mut(), vault_open) };
         }
 
         let api_type = CString::new("opengl").unwrap();
@@ -505,7 +579,7 @@ impl MpvPlayer {
         }
     }
 
-    pub fn load_url_at(&self, url: &str, start_sec: Option<f64>) {
+    pub fn load_url_at(&self, url: &str, start_sec: Option<f64>, page_origin: Option<&str>) {
         let start_val = match start_sec.filter(|&s| s > 0.05) {
             Some(sec) => format!("{sec:.3}"),
             None => "none".into(),
@@ -518,7 +592,15 @@ impl MpvPlayer {
         self.set_flag("pause", false);
         *self.live_probe.lock().unwrap() = LiveProbe::default();
         self.set_cache_pause_wait("0.5");
-        self.cmd_async(&["loadfile", url, "replace"]);
+        if url.starts_with("sdvault://") || url.starts_with("http://127.0.0.1:") {
+            self.cmd_async(&["loadfile", url, "replace", "-1", "ytdl=no"]);
+        } else if let Some(origin) = page_origin {
+            // File-local headers must not follow the user to a different stream.
+            let options = format!("referrer={origin}/,http-header-fields=Origin: {origin},ytdl=no");
+            self.cmd_async(&["loadfile", url, "replace", "-1", &options]);
+        } else {
+            self.cmd_async(&["loadfile", url, "replace"]);
+        }
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -543,6 +625,26 @@ impl MpvPlayer {
 
     pub fn toggle_pause(&self) {
         self.cmd_async(&["cycle", "pause"]);
+    }
+
+    /// Entries in the playlist the page or stream provided (episodes, parts). 0 or 1 means none.
+    pub fn playlist_count(&self) -> i64 {
+        self.get_int64("playlist-count")
+    }
+
+    pub fn playlist_media_url(&self) -> Option<String> {
+        let path = self.get_string("path")?;
+        let url = path.strip_prefix("ytdl://").unwrap_or(&path);
+        let parsed = reqwest::Url::parse(url).ok()?;
+        (parsed.scheme() == "https").then(|| parsed.to_string())
+    }
+
+    pub fn playlist_next(&self) {
+        self.cmd_async(&["playlist-next", "force"]);
+    }
+
+    pub fn playlist_prev(&self) {
+        self.cmd_async(&["playlist-prev", "force"]);
     }
 
     pub fn seek_relative(&self, sec: f64) {
@@ -1018,5 +1120,74 @@ impl MpvPlayer {
                 drop(Box::from_raw(self.repaint_ctx));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod vault_stream_tests {
+    use super::*;
+
+    /// Real libmpv reads an encrypted file through the `sdvault` protocol and sees the right length.
+    /// Needs libmpv and `STREAMD_TEST_CLIP=<path to a short mp4>`.
+    #[test]
+    #[ignore]
+    fn mpv_plays_a_locked_folder_file_from_memory() {
+        let Ok(clip) = std::env::var("STREAMD_TEST_CLIP") else { return };
+        let root = std::env::temp_dir().join(format!("streamd-mpv-vault-{}", std::process::id()));
+        crate::vault_store::use_test_root(root.join("vaults"));
+        let f = crate::vault_store::create("t", "password1").unwrap();
+        let done = std::sync::atomic::AtomicU64::new(0);
+        let item = crate::vault_store::import(&f.id, std::path::Path::new(&clip), &done).unwrap();
+        let reader = crate::vault_store::open_reader(&f.id, &item.id).unwrap();
+        let url = crate::vault_store::publish(reader);
+
+        let api = MpvApi::load().unwrap();
+        unsafe {
+            let h = (api.create)();
+            let set = |k: &str, v: &str| {
+                let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+                (api.set_option_string)(h, k.as_ptr(), v.as_ptr());
+            };
+            set("vo", "null");
+            set("ao", "null");
+            set("ytdl", "no");
+            assert!(((api.initialize)(h)) >= 0);
+            (api.stream_cb_add_ro.expect("libmpv has stream callbacks"))(h, b"sdvault\0".as_ptr() as *const c_char, ptr::null_mut(), vault_open);
+            let args = [CString::new("loadfile").unwrap(), CString::new(url.clone()).unwrap(), CString::new("replace").unwrap()];
+            let mut ptrs: Vec<*const c_char> = args.iter().map(|c| c.as_ptr()).collect();
+            ptrs.push(ptr::null());
+            assert!((api.command)(h, ptrs.as_mut_ptr()) >= 0);
+            // Events: 7 = end-file, 8 = file-loaded.
+            let (mut loaded, mut ended) = (false, false);
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs() < 20 && !loaded && !ended {
+                #[repr(C)]
+                struct Ev {
+                    id: c_int,
+                    error: c_int,
+                    reply: u64,
+                    data: *mut c_void,
+                }
+                let ev = (api.wait_event)(h, 0.2) as *const Ev;
+                match (*ev).id {
+                    8 => loaded = true,
+                    7 => ended = true,
+                    _ => {}
+                }
+            }
+            assert!(loaded, "mpv did not load the encrypted file (ended={ended})");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let name = CString::new("duration").unwrap();
+            let mut dur = 0f64;
+            (api.get_property)(h, name.as_ptr(), 5, &mut dur as *mut f64 as *mut c_void);
+            assert!((dur - 6.0).abs() < 0.5, "duration was {dur}");
+            let name = CString::new("video-params/w").unwrap();
+            let mut w = 0i64;
+            (api.get_property)(h, name.as_ptr(), 4, &mut w as *mut i64 as *mut c_void);
+            assert_eq!(w, 320);
+            (api.terminate_destroy)(h);
+        }
+        crate::vault_store::lock_all();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
