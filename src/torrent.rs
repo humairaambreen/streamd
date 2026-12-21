@@ -20,13 +20,59 @@ fn rt() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// Pieces of torrents being watched live here, and are deleted when streamd quits.
+/// Pieces of torrents being watched live here, in a folder of this process, and are deleted when
+/// streamd quits. A second streamd running at the same time keeps its own folder.
 pub fn cache_dir() -> PathBuf {
+    root_dir().join(std::process::id().to_string())
+}
+
+fn root_dir() -> PathBuf {
     crate::library_state_path().with_file_name("torrent-cache")
 }
 
 pub fn wipe_cache() {
     let _ = std::fs::remove_dir_all(cache_dir());
+}
+
+/// Removes what a crashed or killed streamd left behind (folders of processes that no longer run,
+/// and the single-folder layout of older versions).
+pub fn sweep_stale() {
+    let Ok(rd) = std::fs::read_dir(root_dir()) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        match name.parse::<u32>() {
+            Ok(pid) if pid == std::process::id() || process_alive(pid) => {}
+            _ => {
+                let p = e.path();
+                let _ = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // Signal 0 only checks that the process exists (EPERM still means it does).
+    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok && code == 259 // STILL_ACTIVE
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_alive(_pid: u32) -> bool {
+    false
 }
 
 async fn session() -> Result<Arc<Session>, String> {

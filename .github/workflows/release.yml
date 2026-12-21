@@ -75,43 +75,7 @@ jobs:
             -p "@loader_path/"
           cp stage/libmpv.2.dylib "$APP/Contents/Frameworks/libmpv.2.dylib"
 
-          cat > "$APP/Contents/Info.plist" << 'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleExecutable</key><string>streamd</string>
-            <key>CFBundleIdentifier</key><string>com.streamd.app</string>
-            <key>CFBundleName</key><string>streamd</string>
-            <key>CFBundleVersion</key><string>0.1.0</string>
-            <key>CFBundleShortVersionString</key><string>0.1.0</string>
-            <key>CFBundleIconFile</key><string>icon.icns</string>
-            <key>NSHighResolutionCapable</key><true/>
-            <key>CFBundleDocumentTypes</key>
-            <array>
-              <dict>
-                <key>CFBundleTypeName</key><string>Video File</string>
-                <key>CFBundleTypeRole</key><string>Viewer</string>
-                <key>LSHandlerRank</key><string>Alternate</string>
-                <key>CFBundleTypeExtensions</key>
-                <array>
-                  <string>mkv</string><string>mp4</string><string>mov</string>
-                  <string>m4v</string><string>webm</string><string>avi</string>
-                  <string>ts</string><string>m2ts</string><string>flv</string>
-                  <string>wmv</string><string>part</string><string>crdownload</string>
-                  <string>jpg</string><string>jpeg</string><string>png</string>
-                  <string>webp</string><string>gif</string><string>bmp</string>
-                  <string>tiff</string><string>heic</string><string>heif</string>
-                  <string>avif</string><string>mp3</string><string>flac</string>
-                  <string>wav</string><string>m4a</string><string>aac</string>
-                  <string>ogg</string><string>opus</string><string>aiff</string>
-                  <string>wma</string>
-                </array>
-              </dict>
-            </array>
-          </dict>
-          </plist>
-          EOF
+          cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
 
           codesign --force --deep --sign - "$APP"
           (cd dist && zip -r "../streamd-macos-arm64.zip" streamd.app)
@@ -142,6 +106,8 @@ jobs:
           cp target/release/streamd dist/streamd-linux-x64/
           cp -L /usr/lib/x86_64-linux-gnu/libmpv.so.2 dist/streamd-linux-x64/ || true
           cp README.md dist/streamd-linux-x64/
+          cp packaging/linux/streamd.desktop packaging/linux/streamd.xml packaging/linux/install.sh packaging/linux/icon.png dist/streamd-linux-x64/
+          chmod +x dist/streamd-linux-x64/install.sh
           tar -czf streamd-linux-x64.tar.gz -C dist streamd-linux-x64
 
       - uses: actions/upload-artifact@v4

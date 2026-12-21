@@ -253,6 +253,7 @@ fn decode_photo(mut bytes: Vec<u8>, name: &str) -> Result<egui::ColorImage, Stri
     }
     let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("img").to_string();
     let dir = std::env::temp_dir().join(format!("streamd-pic-{}", store::random_hex()));
+    #[allow(unused_mut)]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);

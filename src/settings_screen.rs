@@ -914,6 +914,16 @@ impl StreamdApp {
             ctx.open_url(egui::OpenUrl::new_tab("https://github.com/humairaambreen/streamd"));
         }
 
+        if crate::assoc::needed() {
+            section(ui, "File types");
+            if link_row(ui, "Open .streamd, .torrent and magnet links with streamd", Color32::WHITE, "", draw_chevron_right) {
+                crate::assoc::register();
+            }
+            if let Some(msg) = crate::assoc::last_result() {
+                caption(ui, &msg);
+            }
+        }
+
         section(ui, "Updates");
         let st = self.updater.state();
         match st {

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-streamd">
+    <comment>streamd locked folder</comment>
+    <magic priority="60"><match type="string" value="STREAMD" offset="0"/></magic>
+    <glob pattern="*.streamd"/>
+    <icon name="streamd"/>
+  </mime-type>
+</mime-info>

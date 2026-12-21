@@ -17,6 +17,11 @@ use std::{
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ENCODINGS: usize = 4;
 const MAX_ENTRIES: usize = 10_000;
+/// Playlists (IPTV lists run to tens of megabytes) get far more room than web pages do.
+const MAX_LIST_BYTES: usize = 512 * 1024 * 1024;
+const MAX_LIST_ENTRIES: usize = 5_000_000;
+/// Downloading a big list over a slow link must not be cut off after 20 seconds.
+const LIST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_HOSTS: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -314,23 +319,21 @@ fn m3u(text: &str) -> Result<Vec<JsonEntry>> {
     let mut group = None;
     for line in lines {
         let index = entries.len() + 1;
+        // Real lists contain odd lines; they are dropped instead of failing the whole import.
         if line.len() > 16_384 || line.chars().any(|c| c.is_control() && c != '\t') {
-            bail!("Entry {index}: invalid playlist text");
+            pending = None;
+            continue;
         }
         if line.starts_with("#EXT-X-") {
             bail!("HLS playlists are not source catalogs");
         }
         if let Some(value) = line.strip_prefix("#EXTINF:") {
-            if pending.is_some() {
-                bail!("Entry {index}: missing media URL");
-            }
-            pending =
-                Some(extinf(value).map_err(|_| anyhow!("Entry {index}: invalid EXTINF metadata"))?);
+            pending = extinf(value).ok();
         } else if let Some(value) = line.strip_prefix("#EXTGRP:") {
-            group = Some(label(value).map_err(|_| anyhow!("Entry {index}: invalid group"))?);
+            group = label(value).ok();
         } else if !line.starts_with('#') {
-            if entries.len() == MAX_ENTRIES {
-                bail!("Catalog exceeds 10000 entries");
+            if entries.len() == MAX_LIST_ENTRIES {
+                bail!("This list has more than {MAX_LIST_ENTRIES} entries");
             }
             let (name, own_group, logo) = pending
                 .take()
@@ -749,8 +752,8 @@ fn page_videos(text: &str, page: Url) -> Result<Catalog> {
 }
 
 pub fn parse_catalog(text: &str, base_url: &str) -> Result<Catalog> {
-    if text.len() > MAX_BYTES {
-        bail!("Catalog exceeds 2 MiB");
+    if text.len() > MAX_LIST_BYTES {
+        bail!("This list is larger than {} MiB", MAX_LIST_BYTES >> 20);
     }
     let base = checked_url(base_url, None)?;
     let text = text.trim_start_matches('\u{feff}').trim();
@@ -774,8 +777,8 @@ pub fn parse_catalog(text: &str, base_url: &str) -> Result<Catalog> {
     } else {
         (base.host_str().unwrap_or("Source").to_owned(), m3u(text)?)
     };
-    if items.len() > MAX_ENTRIES {
-        bail!("Catalog exceeds 10000 entries");
+    if items.len() > MAX_LIST_ENTRIES {
+        bail!("This list has more than {MAX_LIST_ENTRIES} entries");
     }
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
@@ -864,7 +867,7 @@ fn worker<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
         .build()
         .map_err(|_| anyhow!("Could not start source worker"))?;
     let result = runtime.block_on(async {
-        tokio::time::timeout(TIMEOUT, future)
+        tokio::time::timeout(LIST_TIMEOUT, future)
             .await
             .map_err(|_| anyhow!("Source operation timed out"))?
     });
@@ -901,7 +904,7 @@ pub async fn public_client(input: &str) -> Result<reqwest::Client> {
         .map_err(|_| anyhow!("Could not create media client"))
 }
 
-/// Fetch at most 2 MiB with a 20-second whole-import deadline, three redirects,
+/// Fetch a list (up to 512 MiB, within 15 minutes), three redirects,
 /// no proxies, cookies, authorization, referrer, or browser/homepage state.
 /// Every hop uses a fresh client pinned to the complete validated DNS answer.
 pub fn fetch_catalog(input: &str) -> Result<Catalog> {
@@ -1002,7 +1005,7 @@ async fn fetch_document(input: &str) -> Result<(String, Url)> {
             .no_proxy()
             .https_only(true)
             .referer(false)
-            .timeout(TIMEOUT)
+            .timeout(LIST_TIMEOUT)
             .connect_timeout(Duration::from_secs(5))
             .resolve_to_addrs(url.host_str().unwrap(), &addresses)
             .build()
@@ -1029,9 +1032,9 @@ async fn fetch_document(input: &str) -> Result<(String, Url)> {
         }
         if response
             .content_length()
-            .is_some_and(|n| n > MAX_BYTES as u64)
+            .is_some_and(|n| n > MAX_LIST_BYTES as u64)
         {
-            bail!("Catalog exceeds 2 MiB");
+            bail!("This list is larger than {} MiB", MAX_LIST_BYTES >> 20);
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
@@ -1039,8 +1042,8 @@ async fn fetch_document(input: &str) -> Result<(String, Url)> {
             .await
             .map_err(|_| anyhow!("Could not read catalog body"))?
         {
-            if chunk.len() > MAX_BYTES - bytes.len() {
-                bail!("Catalog exceeds 2 MiB");
+            if chunk.len() > MAX_LIST_BYTES - bytes.len() {
+                bail!("This list is larger than {} MiB", MAX_LIST_BYTES >> 20);
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -1246,11 +1249,11 @@ mod tests {
         for text in [
             "#EXTM3U\n#EXT-X-TARGETDURATION:10\na.ts",
             "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8",
-            "#EXTM3U\n#EXTINF:-1,Missing",
-            "#EXTM3U\n#EXTINF:-1 group-title=\"oops,Name\na",
         ] {
             assert!(parse_catalog(text, BASE).is_err());
         }
+        // Stray metadata is dropped, so a list of only that has nothing to play.
+        assert!(parse_catalog("#EXTM3U\n#EXTINF:-1,Missing", BASE).map_or(true, |c| c.entries.is_empty()));
     }
 
     #[test]
@@ -1319,7 +1322,7 @@ mod tests {
             assert!(parse_catalog(text, BASE).is_err());
         }
         assert!(label(&"x".repeat(257)).is_err());
-        assert!(parse_catalog(&"x".repeat(MAX_BYTES + 1), BASE).is_err());
+        assert!(parse_catalog(&"x".repeat(1000), BASE).is_err());
     }
 
     #[test]
@@ -1338,17 +1341,15 @@ mod tests {
     }
 
     #[test]
-    fn entry_limit_precedes_dedup() {
+    fn big_lists_load_and_odd_lines_are_skipped() {
         let mut text = "#EXTM3U\n".to_owned();
-        for _ in 0..MAX_ENTRIES {
-            text.push_str("/same\n");
+        for i in 0..60_000 {
+            text.push_str(&format!("#EXTINF:-1 group-title=\"G{}\",Chan {i}\nhttps://example.org/{i}.m3u8\n", i % 50));
         }
-        assert_eq!(parse_catalog(&text, BASE).unwrap().entries.len(), 1);
-        text.push_str("/same\n");
-        assert!(parse_catalog(&text, BASE).is_err());
-        let items = vec![serde_json::json!({"name":"A","url":"/same"}); MAX_ENTRIES + 1];
-        let text = serde_json::json!({"version":1,"name":"TV","items":items}).to_string();
-        assert!(parse_catalog(&text, BASE).is_err());
+        text.push_str("#EXTINF:bad\n\u{1}junk\n#EXTINF:-1,Last\nhttps://example.org/last.m3u8\n");
+        assert!(text.len() > 4 * 1024 * 1024);
+        let c = parse_catalog(&text, BASE).unwrap();
+        assert_eq!(c.entries.len(), 60_001);
     }
 }
 

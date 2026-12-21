@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=streamd
+Comment=Video player
+Exec=streamd %U
+Icon=streamd
+Terminal=false
+Categories=AudioVideo;Player;Video;
+MimeType=application/x-streamd;application/x-bittorrent;x-scheme-handler/magnet;video/mp4;video/x-matroska;video/webm;

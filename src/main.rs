@@ -16,6 +16,8 @@ mod party;
 mod party_crypto;
 mod rtc;
 mod archive;
+mod assoc;
+mod openevents;
 mod biometric;
 mod harden;
 mod lock_ui;
@@ -3290,23 +3292,29 @@ impl StreamdApp {
         }
 
         if let Some(arg) = self.pending_arg.take() {
-            let p = PathBuf::from(arg.strip_prefix("file://").unwrap_or(&arg));
-            if p.is_dir() {
-                self.add_folder(p, &ctx);
-            } else if p.is_file() {
-                if is_photo_ext(&p) {
-                    self.open_photo_path(p, false, false, &ctx);
-                } else {
-                    self.open_local_path(p, true);
-                }
-            } else if arg.starts_with("magnet:") {
-                self.torrent_add_magnet(arg);
-            } else if arg.starts_with("http://") || arg.starts_with("https://") {
-                self.url = arg;
-                self.start_open_url();
-            }
+            self.open_arg(arg, ctx);
         }
+        std::thread::spawn(torrent::sweep_stale);
+    }
 
+    /// A file, folder, `magnet:` or web link handed over by the system or the command line.
+    fn open_arg(&mut self, arg: String, ctx: &egui::Context) {
+        let arg = openevents::decode_arg(&arg);
+        let p = PathBuf::from(&arg);
+        if p.is_dir() {
+            self.add_folder(p, ctx);
+        } else if p.is_file() {
+            if is_photo_ext(&p) {
+                self.open_photo_path(p, false, false, ctx);
+            } else {
+                self.open_local_path(p, true);
+            }
+        } else if arg.starts_with("magnet:") {
+            self.torrent_add_magnet(arg);
+        } else if arg.starts_with("http://") || arg.starts_with("https://") {
+            self.url = arg;
+            self.start_open_url();
+        }
     }
 
     fn save_library(&self) {
@@ -4096,9 +4104,6 @@ impl StreamdApp {
             return false;
         }
         let Ok(bytes) = std::fs::read(path) else { return false };
-        if bytes.len() > 2 * 1024 * 1024 {
-            return false;
-        }
         let text = String::from_utf8_lossy(&bytes).into_owned();
         // A stream's own HLS playlist is for the player, not a list of things to pick from.
         if text.lines().any(|l| l.starts_with("#EXT-X-")) {
@@ -4137,7 +4142,7 @@ impl StreamdApp {
         }
         save_logo_urls(&self.logo_urls);
         self.prefetch_logos(
-            catalog.entries.iter().filter_map(|e| e.logo.clone().map(|l| (e.url.clone(), l))).collect(),
+            catalog.entries.iter().filter_map(|e| e.logo.clone().map(|l| (e.url.clone(), l))).take(300).collect(), // the rest load as their cards appear
         );
         let previous = self.library.iter().find(|item| {
             item.catalog_origin
@@ -4165,10 +4170,13 @@ impl StreamdApp {
             collect(&p.children, &mut old_children, &mut old_last);
         }
         let mut groups: Vec<String> = Vec::new();
-        for e in &catalog.entries {
-            let g = e.group.clone().unwrap_or_else(|| "Other".to_string());
-            if !groups.contains(&g) {
-                groups.push(g);
+        {
+            let mut seen_groups = HashSet::new();
+            for e in &catalog.entries {
+                let g = e.group.clone().unwrap_or_else(|| "Other".to_string());
+                if seen_groups.insert(g.clone()) {
+                    groups.push(g);
+                }
             }
         }
         // A list with several groups (seasons, categories) becomes folders inside the folder.
@@ -12958,6 +12966,11 @@ impl eframe::App for StreamdApp {
         }
 
         self.handle_dropped_files(ctx);
+        if !self.locked {
+            for arg in openevents::take() {
+                self.open_arg(arg, ctx);
+            }
+        }
 
         if let Some(rx) = &self.source_rx {
             match rx.try_recv() {
@@ -13125,6 +13138,8 @@ mod source_library_tests {
 
 fn main() -> anyhow::Result<()> {
     harden::init();
+    // Before the window exists, so a file that launched the app is not missed.
+    openevents::install();
     secure::init();
     let initial_arg = std::env::args().nth(1);
 
@@ -13148,7 +13163,10 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "streamd",
         options,
-        Box::new(move |cc| Ok(Box::new(StreamdApp::new(cc, eng_for_app, initial_arg)))),
+        Box::new(move |cc| {
+            openevents::install();
+            Ok(Box::new(StreamdApp::new(cc, eng_for_app, initial_arg)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
 

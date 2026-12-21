@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>streamd</string>
+  <key>CFBundleIdentifier</key><string>com.streamd.app</string>
+  <key>CFBundleName</key><string>streamd</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleIconFile</key><string>icon.icns</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Video File</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>mkv</string><string>mp4</string><string>mov</string>
+        <string>m4v</string><string>webm</string><string>avi</string>
+        <string>ts</string><string>m2ts</string><string>flv</string>
+        <string>wmv</string><string>part</string><string>crdownload</string>
+        <string>jpg</string><string>jpeg</string><string>png</string>
+        <string>webp</string><string>gif</string><string>bmp</string>
+        <string>tiff</string><string>heic</string><string>heif</string>
+        <string>avif</string><string>mp3</string><string>flac</string>
+        <string>wav</string><string>m4a</string><string>aac</string>
+        <string>ogg</string><string>opus</string><string>aiff</string>
+        <string>wma</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>streamd locked folder</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Owner</string>
+      <key>LSItemContentTypes</key>
+      <array><string>com.streamd.archive</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>BitTorrent file</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>torrent</string></array>
+    </dict>
+  </array>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>Magnet link</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>magnet</string></array>
+    </dict>
+  </array>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.streamd.archive</string>
+      <key>UTTypeDescription</key><string>streamd locked folder</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>streamd</string></array>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>
